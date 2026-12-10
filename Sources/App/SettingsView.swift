@@ -882,7 +882,7 @@ struct GeneralSettingsView: View {
     @AppStorage("auto_power_saver_enabled") private var autoPowerSaverEnabled: Bool = true
     
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.3"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.4"
     }
     
     private var databasePath: String {

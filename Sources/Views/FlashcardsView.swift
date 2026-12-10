@@ -58,6 +58,254 @@ enum SessionFocusFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum FlashcardSortOption: String, CaseIterable, Identifiable {
+    case newestFirst = "Newest First"
+    case oldestFirst = "Oldest First"
+    case dueDateSoonest = "Due Date (Soonest)"
+    case dueDateLatest = "Due Date (Latest)"
+    case hardestFirst = "Hardest (Lowest Ease)"
+    case easiestFirst = "Easiest (Highest Ease)"
+    case intervalShortest = "Shortest Interval"
+    case intervalLongest = "Longest Interval"
+    case alphabeticalAZ = "Question (A–Z)"
+    case alphabeticalZA = "Question (Z–A)"
+    case flaggedFirst = "Flagged First"
+    case moduleCode = "Module (A–Z)"
+    
+    var id: String { rawValue }
+}
+
+enum FlashcardStatusFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case flagged = "Flagged"
+    case due = "Due"
+    case untouched = "New"
+    
+    var id: String { rawValue }
+}
+
+struct FlashcardDeckOrganizer {
+    static func plainPreviewText(_ raw: String) -> String {
+        let cleaned = AILatexPlaceholder.cleanText(raw)
+            .replacingOccurrences(of: "$$", with: " ")
+        let collapsed = cleaned
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    
+    static func plainSortKey(_ raw: String) -> String {
+        var text = plainPreviewText(raw)
+        let trimChars = CharacterSet(charactersIn: "$\\{}[]()\"' ")
+        while let first = text.unicodeScalars.first, trimChars.contains(first) {
+            text.unicodeScalars.removeFirst()
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    
+    static func filterAndSort(
+        _ cards: [Flashcard],
+        query: String,
+        statusFilter: FlashcardStatusFilter,
+        sort: FlashcardSortOption,
+        today: String,
+        modulesDict: [Int: Module]
+    ) -> [Flashcard] {
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        
+        let filtered = cards.filter { card in
+            switch statusFilter {
+            case .all:
+                break
+            case .flagged:
+                if !card.isFlagged { return false }
+            case .due:
+                if !card.nextReviewDate.isEmpty && card.nextReviewDate > today { return false }
+            case .untouched:
+                if !(card.repetitions == 0 && card.interval == 0) { return false }
+            }
+            
+            if !trimmedQuery.isEmpty {
+                let mod = modulesDict[card.moduleId]
+                let matchesFront = card.front.localizedCaseInsensitiveContains(trimmedQuery)
+                let matchesBack = card.back.localizedCaseInsensitiveContains(trimmedQuery)
+                let matchesCode = mod?.code.localizedCaseInsensitiveContains(trimmedQuery) ?? false
+                let matchesName = mod?.name.localizedCaseInsensitiveContains(trimmedQuery) ?? false
+                if !(matchesFront || matchesBack || matchesCode || matchesName) {
+                    return false
+                }
+            }
+            return true
+        }
+        
+        return filtered.sorted { lhs, rhs in
+            switch sort {
+            case .newestFirst:
+                if lhs.createdDate != rhs.createdDate {
+                    return lhs.createdDate > rhs.createdDate
+                }
+                return lhs.id > rhs.id
+                
+            case .oldestFirst:
+                if lhs.createdDate != rhs.createdDate {
+                    return lhs.createdDate < rhs.createdDate
+                }
+                return lhs.id < rhs.id
+                
+            case .dueDateSoonest:
+                let ld = lhs.nextReviewDate.isEmpty ? "0000-00-00" : lhs.nextReviewDate
+                let rd = rhs.nextReviewDate.isEmpty ? "0000-00-00" : rhs.nextReviewDate
+                if ld != rd {
+                    return ld < rd
+                }
+                if lhs.easeFactor != rhs.easeFactor {
+                    return lhs.easeFactor < rhs.easeFactor
+                }
+                return lhs.id < rhs.id
+                
+            case .dueDateLatest:
+                let ld = lhs.nextReviewDate.isEmpty ? "0000-00-00" : lhs.nextReviewDate
+                let rd = rhs.nextReviewDate.isEmpty ? "0000-00-00" : rhs.nextReviewDate
+                if ld != rd {
+                    return ld > rd
+                }
+                return lhs.id > rhs.id
+                
+            case .hardestFirst:
+                if lhs.easeFactor != rhs.easeFactor {
+                    return lhs.easeFactor < rhs.easeFactor
+                }
+                if lhs.interval != rhs.interval {
+                    return lhs.interval < rhs.interval
+                }
+                return lhs.id < rhs.id
+                
+            case .easiestFirst:
+                if lhs.easeFactor != rhs.easeFactor {
+                    return lhs.easeFactor > rhs.easeFactor
+                }
+                if lhs.interval != rhs.interval {
+                    return lhs.interval > rhs.interval
+                }
+                return lhs.id < rhs.id
+                
+            case .intervalShortest:
+                if lhs.interval != rhs.interval {
+                    return lhs.interval < rhs.interval
+                }
+                if lhs.easeFactor != rhs.easeFactor {
+                    return lhs.easeFactor < rhs.easeFactor
+                }
+                return lhs.id < rhs.id
+                
+            case .intervalLongest:
+                if lhs.interval != rhs.interval {
+                    return lhs.interval > rhs.interval
+                }
+                if lhs.easeFactor != rhs.easeFactor {
+                    return lhs.easeFactor > rhs.easeFactor
+                }
+                return lhs.id < rhs.id
+                
+            case .alphabeticalAZ:
+                let cmp = plainSortKey(lhs.front).localizedStandardCompare(plainSortKey(rhs.front))
+                if cmp != .orderedSame {
+                    return cmp == .orderedAscending
+                }
+                return lhs.id < rhs.id
+                
+            case .alphabeticalZA:
+                let cmp = plainSortKey(lhs.front).localizedStandardCompare(plainSortKey(rhs.front))
+                if cmp != .orderedSame {
+                    return cmp == .orderedDescending
+                }
+                return lhs.id < rhs.id
+                
+            case .flaggedFirst:
+                if lhs.isFlagged != rhs.isFlagged {
+                    return lhs.isFlagged && !rhs.isFlagged
+                }
+                if lhs.createdDate != rhs.createdDate {
+                    return lhs.createdDate > rhs.createdDate
+                }
+                return lhs.id > rhs.id
+                
+            case .moduleCode:
+                let lc = modulesDict[lhs.moduleId]?.code ?? ""
+                let rc = modulesDict[rhs.moduleId]?.code ?? ""
+                let cmp = lc.localizedStandardCompare(rc)
+                if cmp != .orderedSame {
+                    return cmp == .orderedAscending
+                }
+                if lhs.createdDate != rhs.createdDate {
+                    return lhs.createdDate > rhs.createdDate
+                }
+                return lhs.id < rhs.id
+            }
+        }
+    }
+    
+    static func formatCardDate(_ rawDate: String, fallbackDate: String) -> String {
+        let trimmed = rawDate.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidate = trimmed.isEmpty ? fallbackDate.trimmingCharacters(in: .whitespacesAndNewlines) : trimmed
+        guard !candidate.isEmpty else { return "Today" }
+        if let parsed = DatabaseManager.dateFormatter.date(from: candidate) {
+            return DatabaseManager.fullDisplayFormatter.string(from: parsed)
+        }
+        return candidate
+    }
+    
+    static func modulesForYear(_ modulesDict: [Int: Module], year: Int) -> [Module] {
+        return modulesDict.values
+            .filter { $0.year == year }
+            .sorted { $0.code.localizedStandardCompare($1.code) == .orderedAscending }
+    }
+}
+
+@MainActor
+struct FlashcardRenderedPreviewBox: View {
+    let rawText: String
+    var isGenerating: Bool = false
+    var placeholder: String = "Preview will appear here as you type."
+    
+    var body: some View {
+        let clean = AILatexPlaceholder.cleanText(rawText)
+        let showsPending = isGenerating || AILatexPlaceholder.hasPlaceholder(rawText)
+        
+        VStack(alignment: .leading, spacing: 8) {
+            if !clean.isEmpty {
+                if isLaTeX(clean) {
+                    LaTeXView(latex: clean)
+                } else {
+                    Text(clean)
+                        .font(.body)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            
+            if showsPending {
+                AILaTeXGeneratingView()
+            } else if clean.isEmpty {
+                Text(placeholder)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .padding(.vertical, 4)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(NSColor.windowBackgroundColor))
+        .cornerRadius(8)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
+        )
+        .clipped()
+    }
+}
+
 struct FlashcardScheduler {
     /// Shuffles cards while interleaving across modules in randomized round-robin waves
     /// so cards from the same module do not clump together in multi-module study mode.
@@ -375,16 +623,21 @@ struct FlipCardView: View {
             .padding(.horizontal, 14)
             
             Spacer()
-            if isLaTeX(front) {
-                LaTeXView(latex: front)
-                    .frame(height: 130)
-                    .padding(.horizontal, 20)
-            } else {
-                Text(front)
-                    .font(.system(size: 20, weight: .medium))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 25)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack {
+                    if isLaTeX(front) {
+                        LaTeXView(latex: front)
+                            .padding(.horizontal, 20)
+                    } else {
+                        Text(front)
+                            .font(.system(size: 20, weight: .medium))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 25)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 160, alignment: .center)
             }
+            .frame(maxHeight: 190)
             Spacer()
             Text("Click to Flip")
                 .font(.caption)
@@ -438,16 +691,21 @@ struct FlipCardView: View {
             .padding(.horizontal, 14)
             
             Spacer()
-            if isLaTeX(back) {
-                LaTeXView(latex: back)
-                    .frame(height: 130)
-                    .padding(.horizontal, 20)
-            } else {
-                Text(back)
-                    .font(.system(size: 20, weight: .medium))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 25)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack {
+                    if isLaTeX(back) {
+                        LaTeXView(latex: back)
+                            .padding(.horizontal, 20)
+                    } else {
+                        Text(back)
+                            .font(.system(size: 20, weight: .medium))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 25)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 160, alignment: .center)
             }
+            .frame(maxHeight: 190)
             Spacer()
             Text("Click to Flip")
                 .font(.caption)
@@ -603,6 +861,7 @@ struct FlashcardsView: View {
     let mode: FlashcardMode
     let isExamMode: Bool
     var isActive: Bool = true
+    var onClose: (() -> Void)? = nil
     
     @State private var currentMode: FlashcardMode = .start
     
@@ -673,12 +932,26 @@ struct FlashcardsView: View {
     @State private var activeChartPopup: ActiveChartPopup? = nil
     
     // Manage & Edit State
+    @AppStorage("flashcard_manage_sort") private var manageSortRaw: String = FlashcardSortOption.newestFirst.rawValue
     @State private var selectedCards = Set<Flashcard.ID>()
     @State private var searchField: String = ""
-    @State private var editingCard: Flashcard? = nil
+    
+    @State private var activeEditingCardId: Int? = nil
     @State private var editFrontText: String = ""
     @State private var editBackText: String = ""
-    @State private var showEditCardSheet: Bool = false
+    @State private var originalFrontText: String = ""
+    @State private var originalBackText: String = ""
+    @State private var justSavedFeedback: Bool = false
+    
+    @State private var showDeleteConfirmAlert: Bool = false
+    @State private var pendingDeleteIds: [Int] = []
+    @State private var batchTargetModuleId: Int = 0
+    
+    @State private var showManageLatexHelper: Bool = false
+    @StateObject private var manageLatexHelper = LaTeXHelperController()
+    @State private var isGeneratingManageFrontLatex: Bool = false
+    @State private var isGeneratingManageBackLatex: Bool = false
+    @FocusState private var manageFocusedField: FocusField?
     
     // Flagged Correction Queue State
     @State private var flaggedCorrectionQueue: [Flashcard] = []
@@ -724,17 +997,27 @@ struct FlashcardsView: View {
             }
         }
         .onChange(of: activeModuleId) { oldValue, newValue in
-            currentMode = mode
-            dueCards.removeAll()
-            sessionCards.removeAll()
-            isSessionComplete = false
-            currentCardIdx = 0
-            if isActive {
-                loadInitialData()
+            if currentMode == .manage {
+                commitPendingEditsIfValid()
+                if isActive {
+                    loadInitialData()
+                }
+            } else {
+                currentMode = mode
+                dueCards.removeAll()
+                sessionCards.removeAll()
+                isSessionComplete = false
+                currentCardIdx = 0
+                if isActive {
+                    loadInitialData()
+                }
             }
         }
         .onChange(of: activeYear) { oldValue, newValue in
             loadModules()
+            if currentMode == .manage {
+                commitPendingEditsIfValid()
+            }
             if isActive {
                 loadInitialData()
             }
@@ -759,6 +1042,12 @@ struct FlashcardsView: View {
                 loadDueCards()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .modulesDidChange)) { _ in
+            loadModules()
+            if isActive && currentMode != .review {
+                loadInitialData()
+            }
+        }
         .onDisappear {
             fcTimer?.invalidate()
             logActiveSeconds()
@@ -774,6 +1063,7 @@ struct FlashcardsView: View {
         loadModules()
         if currentMode == .manage {
             loadAllCards()
+            syncManageSelectionAfterDataChange()
         } else if currentMode == .review {
             // Already initialized in startNewSession; do not reload/wipe session cards
             if sessionCards.isEmpty && !isSessionComplete {
@@ -888,16 +1178,16 @@ struct FlashcardsView: View {
         switch sessionFocusFilter {
         case .allDue:
             if studyAhead {
-                pool = DatabaseManager.shared.getFlashcards(forYear: targetYear, forModuleId: targetModId)
+                pool = DatabaseManager.shared.getFlashcards(forYear: targetYear, forModuleId: targetModId, excludeCompletedExams: true)
             } else {
-                pool = DatabaseManager.shared.getDueFlashcards(forYear: targetYear, forModuleId: targetModId, today: today)
+                pool = DatabaseManager.shared.getDueFlashcards(forYear: targetYear, forModuleId: targetModId, today: today, excludeCompletedExams: true)
             }
         case .lowEase:
             if studyAhead {
-                let all = DatabaseManager.shared.getFlashcards(forYear: targetYear, forModuleId: targetModId)
+                let all = DatabaseManager.shared.getFlashcards(forYear: targetYear, forModuleId: targetModId, excludeCompletedExams: true)
                 pool = all.filter { $0.easeFactor < 2.3 }
             } else {
-                let due = DatabaseManager.shared.getDueFlashcards(forYear: targetYear, forModuleId: targetModId, today: today)
+                let due = DatabaseManager.shared.getDueFlashcards(forYear: targetYear, forModuleId: targetModId, today: today, excludeCompletedExams: true)
                 pool = due.filter { $0.easeFactor < 2.3 }
             }
         }
@@ -929,9 +1219,45 @@ struct FlashcardsView: View {
     
     // MARK: - Start Landing View
     
+    private var excludedCompletedExamModules: [Module] {
+        if isExamMode {
+            if let modId = activeModuleId, let mod = modulesDict[modId], mod.isExamDone {
+                return [mod]
+            }
+            return []
+        }
+        return modulesDict.values
+            .filter { $0.year == activeYear && $0.isExamDone }
+            .sorted { $0.code < $1.code }
+    }
+    
     private var startBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Flashcards")
+                        .font(.title2)
+                        .bold()
+                    if !excludedCompletedExamModules.isEmpty {
+                        HStack(spacing: 5) {
+                            Image(systemName: isExamMode ? "checkmark.circle.fill" : "checkmark.circle")
+                                .font(.caption2)
+                                .foregroundColor(.green)
+                            if isExamMode, let mod = excludedCompletedExamModules.first {
+                                Text("Exam completed for \(mod.code) — excluded from practice")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            } else {
+                                let codes = excludedCompletedExamModules.map(\.code).joined(separator: ", ")
+                                Text("Excluding \(excludedCompletedExamModules.count) completed exam\(excludedCompletedExamModules.count == 1 ? "" : "s"): \(codes)")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                
                 RatioTrackerBar(isExamMode: isExamMode)
                 
                 // Statistics Grid
@@ -1035,21 +1361,39 @@ struct FlashcardsView: View {
                         
                         if dueCards.isEmpty {
                             VStack(spacing: 12) {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "checkmark.seal.fill")
-                                        .foregroundColor(.green)
-                                        .font(.title3)
-                                    Text("All Caught Up for Today")
-                                        .font(.headline)
-                                        .foregroundColor(.green)
-                                    Spacer()
-                                    Text("\(allCards.count) Total Cards In Deck")
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
+                                if allCards.isEmpty {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: excludedCompletedExamModules.isEmpty ? "rectangle.stack" : "checkmark.circle.fill")
+                                            .foregroundColor(excludedCompletedExamModules.isEmpty ? .secondary : .green)
+                                            .font(.title3)
+                                        Text(excludedCompletedExamModules.isEmpty ? "No Active Cards in Scope" : "Exam Completed — Module Excluded")
+                                            .font(.headline)
+                                            .foregroundColor(excludedCompletedExamModules.isEmpty ? .secondary : .primary)
+                                        Spacer()
+                                        Text("0 Active Cards")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .padding(12)
+                                    .background(Color.secondary.opacity(0.08))
+                                    .cornerRadius(8)
+                                } else {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "checkmark.seal.fill")
+                                            .foregroundColor(.green)
+                                            .font(.title3)
+                                        Text("All Caught Up for Today")
+                                            .font(.headline)
+                                            .foregroundColor(.green)
+                                        Spacer()
+                                        Text("\(allCards.count) Total Cards In Deck")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                    .padding(12)
+                                    .background(Color.green.opacity(0.1))
+                                    .cornerRadius(8)
                                 }
-                                .padding(12)
-                                .background(Color.green.opacity(0.1))
-                                .cornerRadius(8)
                                 
                                 HStack(spacing: 12) {
                                     Button(action: {
@@ -1057,7 +1401,7 @@ struct FlashcardsView: View {
                                     }) {
                                         HStack {
                                             Image(systemName: "bolt.fill")
-                                            Text("Study Ahead (\(min(activeCount, max(allCards.count, 1))) Cards • Extra Practice)")
+                                            Text("Study Ahead (\(min(activeCount, allCards.count)) Cards • Extra Practice)")
                                                 .font(.headline)
                                         }
                                         .frame(maxWidth: .infinity)
@@ -1065,6 +1409,7 @@ struct FlashcardsView: View {
                                     }
                                     .buttonStyle(.borderedProminent)
                                     .controlSize(.large)
+                                    .disabled(allCards.isEmpty)
                                     .pointingHandCursor()
                                 }
                             }
@@ -1456,16 +1801,16 @@ struct FlashcardsView: View {
         switch sessionFocusFilter {
         case .allDue:
             if studyAhead {
-                cards = DatabaseManager.shared.getFlashcards(forYear: targetYear, forModuleId: targetModId)
+                cards = DatabaseManager.shared.getFlashcards(forYear: targetYear, forModuleId: targetModId, excludeCompletedExams: true)
             } else {
-                cards = DatabaseManager.shared.getDueFlashcards(forYear: targetYear, forModuleId: targetModId, today: today)
+                cards = DatabaseManager.shared.getDueFlashcards(forYear: targetYear, forModuleId: targetModId, today: today, excludeCompletedExams: true)
             }
         case .lowEase:
             if studyAhead {
-                let all = DatabaseManager.shared.getFlashcards(forYear: targetYear, forModuleId: targetModId)
+                let all = DatabaseManager.shared.getFlashcards(forYear: targetYear, forModuleId: targetModId, excludeCompletedExams: true)
                 cards = all.filter { $0.easeFactor < 2.3 }
             } else {
-                let due = DatabaseManager.shared.getDueFlashcards(forYear: targetYear, forModuleId: targetModId, today: today)
+                let due = DatabaseManager.shared.getDueFlashcards(forYear: targetYear, forModuleId: targetModId, today: today, excludeCompletedExams: true)
                 cards = due.filter { $0.easeFactor < 2.3 }
             }
         }
@@ -1640,9 +1985,38 @@ struct FlashcardsView: View {
                 if isCorrectingFlaggedCards && flaggedCardIdx < flaggedCorrectionQueue.count {
                     let card = flaggedCorrectionQueue[flaggedCardIdx]
                     VStack(alignment: .leading, spacing: 14) {
-                        HStack {
+                        HStack(spacing: 8) {
                             Image(systemName: "flag.fill").foregroundColor(.purple)
                             Text("Correcting Flagged Card (\(flaggedCardIdx + 1) of \(flaggedCorrectionQueue.count))").font(.headline)
+                            
+                            if flaggedCorrectionQueue.count > 1 {
+                                HStack(spacing: 4) {
+                                    Button(action: {
+                                        flaggedCardIdx = (flaggedCardIdx - 1 + flaggedCorrectionQueue.count) % flaggedCorrectionQueue.count
+                                        frontText = flaggedCorrectionQueue[flaggedCardIdx].front
+                                        backText = flaggedCorrectionQueue[flaggedCardIdx].back
+                                    }) {
+                                        Image(systemName: "chevron.left")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .pointingHandCursor()
+                                    .accessibilityLabel("Previous flagged card")
+                                    
+                                    Button(action: {
+                                        flaggedCardIdx = (flaggedCardIdx + 1) % flaggedCorrectionQueue.count
+                                        frontText = flaggedCorrectionQueue[flaggedCardIdx].front
+                                        backText = flaggedCorrectionQueue[flaggedCardIdx].back
+                                    }) {
+                                        Image(systemName: "chevron.right")
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .pointingHandCursor()
+                                    .accessibilityLabel("Next flagged card")
+                                }
+                            }
+                            
                             Spacer()
                             Button("Skip to Create New Cards") {
                                 isCorrectingFlaggedCards = false
@@ -1721,46 +2095,30 @@ struct FlashcardsView: View {
                         // Live LaTeX Preview
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Live LaTeX Preview:").bold()
-                            VStack(alignment: .leading, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 10) {
                                 if !frontText.isEmpty || !backText.isEmpty || isGeneratingFrontLatex || isGeneratingBackLatex {
                                     if !frontText.isEmpty || isGeneratingFrontLatex {
                                         VStack(alignment: .leading, spacing: 4) {
-                                            Text("Front:").font(.caption).foregroundColor(.secondary)
-                                            let clean = AILatexPlaceholder.cleanText(frontText)
-                                            if !clean.isEmpty {
-                                                if isLaTeX(clean) {
-                                                    LaTeXView(latex: clean)
-                                                        .frame(height: 45)
-                                                } else {
-                                                    Text(clean)
-                                                        .font(.body)
-                                                        .padding(.horizontal, 4)
-                                                }
-                                            }
-                                            if isGeneratingFrontLatex || AILatexPlaceholder.hasPlaceholder(frontText) {
-                                                AILaTeXGeneratingView()
-                                                    .frame(height: 42)
-                                            }
+                                            Text("Front:")
+                                                .font(.caption)
+                                                .bold()
+                                                .foregroundColor(.secondary)
+                                            FlashcardRenderedPreviewBox(
+                                                rawText: frontText,
+                                                isGenerating: isGeneratingFrontLatex
+                                            )
                                         }
                                     }
                                     if !backText.isEmpty || isGeneratingBackLatex {
                                         VStack(alignment: .leading, spacing: 4) {
-                                            Text("Back:").font(.caption).foregroundColor(.secondary)
-                                            let clean = AILatexPlaceholder.cleanText(backText)
-                                            if !clean.isEmpty {
-                                                if isLaTeX(clean) {
-                                                    LaTeXView(latex: clean)
-                                                        .frame(height: 45)
-                                                } else {
-                                                    Text(clean)
-                                                        .font(.body)
-                                                        .padding(.horizontal, 4)
-                                                }
-                                            }
-                                            if isGeneratingBackLatex || AILatexPlaceholder.hasPlaceholder(backText) {
-                                                AILaTeXGeneratingView()
-                                                    .frame(height: 42)
-                                            }
+                                            Text("Back:")
+                                                .font(.caption)
+                                                .bold()
+                                                .foregroundColor(.secondary)
+                                            FlashcardRenderedPreviewBox(
+                                                rawText: backText,
+                                                isGenerating: isGeneratingBackLatex
+                                            )
                                         }
                                     }
                                 } else {
@@ -1772,10 +2130,10 @@ struct FlashcardsView: View {
                             }
                             .padding(12)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color(NSColor.windowBackgroundColor))
-                            .cornerRadius(6)
+                            .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
+                            .cornerRadius(8)
                             .overlay(
-                                RoundedRectangle(cornerRadius: 6)
+                                RoundedRectangle(cornerRadius: 8)
                                     .stroke(Color.secondary.opacity(0.15), lineWidth: 1)
                             )
                         }
@@ -1894,46 +2252,30 @@ struct FlashcardsView: View {
                             // Live LaTeX Preview
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("Live LaTeX Preview:").bold()
-                                VStack(alignment: .leading, spacing: 8) {
+                                VStack(alignment: .leading, spacing: 10) {
                                     if !frontText.isEmpty || !backText.isEmpty || isGeneratingFrontLatex || isGeneratingBackLatex {
                                         if !frontText.isEmpty || isGeneratingFrontLatex {
                                             VStack(alignment: .leading, spacing: 4) {
-                                                Text("Front:").font(.caption).foregroundColor(.secondary)
-                                                let clean = AILatexPlaceholder.cleanText(frontText)
-                                                if !clean.isEmpty {
-                                                    if isLaTeX(clean) {
-                                                        LaTeXView(latex: clean)
-                                                            .frame(height: 45)
-                                                    } else {
-                                                        Text(clean)
-                                                            .font(.body)
-                                                            .padding(.horizontal, 4)
-                                                    }
-                                                }
-                                                if isGeneratingFrontLatex || AILatexPlaceholder.hasPlaceholder(frontText) {
-                                                    AILaTeXGeneratingView()
-                                                        .frame(height: 42)
-                                                }
+                                                Text("Front:")
+                                                    .font(.caption)
+                                                    .bold()
+                                                    .foregroundColor(.secondary)
+                                                FlashcardRenderedPreviewBox(
+                                                    rawText: frontText,
+                                                    isGenerating: isGeneratingFrontLatex
+                                                )
                                             }
                                         }
                                         if !backText.isEmpty || isGeneratingBackLatex {
                                             VStack(alignment: .leading, spacing: 4) {
-                                                Text("Back:").font(.caption).foregroundColor(.secondary)
-                                                let clean = AILatexPlaceholder.cleanText(backText)
-                                                if !clean.isEmpty {
-                                                    if isLaTeX(clean) {
-                                                        LaTeXView(latex: clean)
-                                                            .frame(height: 45)
-                                                    } else {
-                                                        Text(clean)
-                                                            .font(.body)
-                                                            .padding(.horizontal, 4)
-                                                    }
-                                                }
-                                                if isGeneratingBackLatex || AILatexPlaceholder.hasPlaceholder(backText) {
-                                                    AILaTeXGeneratingView()
-                                                        .frame(height: 42)
-                                                }
+                                                Text("Back:")
+                                                    .font(.caption)
+                                                    .bold()
+                                                    .foregroundColor(.secondary)
+                                                FlashcardRenderedPreviewBox(
+                                                    rawText: backText,
+                                                    isGenerating: isGeneratingBackLatex
+                                                )
                                             }
                                         }
                                     } else {
@@ -1945,10 +2287,10 @@ struct FlashcardsView: View {
                                 }
                                 .padding(12)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color(NSColor.windowBackgroundColor))
-                                .cornerRadius(6)
+                                .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
+                                .cornerRadius(8)
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
+                                    RoundedRectangle(cornerRadius: 8)
                                         .stroke(Color.secondary.opacity(0.15), lineWidth: 1)
                                 )
                             }
@@ -2058,325 +2400,405 @@ struct FlashcardsView: View {
     
     // MARK: - Manage Body
     
+    private var manageSortOption: FlashcardSortOption {
+        FlashcardSortOption(rawValue: manageSortRaw) ?? .newestFirst
+    }
+    
+    private var currentYearModules: [Module] {
+        FlashcardDeckOrganizer.modulesForYear(modulesDict, year: activeYear)
+    }
+    
+    private var activeManageModuleId: Int? {
+        guard let modId = activeModuleId,
+              currentYearModules.contains(where: { $0.id == modId }) else {
+            return nil
+        }
+        return modId
+    }
+    
+    private var displayedManageCards: [Flashcard] {
+        FlashcardDeckOrganizer.filterAndSort(
+            allCards,
+            query: searchField,
+            statusFilter: .all,
+            sort: manageSortOption,
+            today: formatDate(Date()),
+            modulesDict: modulesDict
+        )
+    }
+    
+    private var activeEditingCard: Flashcard? {
+        guard let id = activeEditingCardId else { return nil }
+        return allCards.first(where: { $0.id == id })
+    }
+    
+    private var hasUnsavedEditChanges: Bool {
+        guard activeEditingCardId != nil else { return false }
+        return editFrontText != originalFrontText ||
+               editBackText != originalBackText
+    }
+    
+    private var isManageEditValid: Bool {
+        !editFrontText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !editBackText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !isGeneratingManageFrontLatex &&
+        !isGeneratingManageBackLatex
+    }
+    
     private var manageBody: some View {
-        VStack(spacing: 10) {
-            HStack {
-                Text("Manage Flashcards")
-                    .font(.title2)
-                    .bold()
-                
-                Spacer()
-                
-                TextField("Search flashcards...", text: $searchField)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 200)
-                    .onChange(of: searchField) { _, _ in
-                        loadAllCards()
-                    }
-            }
-            .padding(.horizontal)
-            .padding(.top, 15)
-            
-            List(selection: $selectedCards) {
-                ForEach(allCards) { card in
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            if let mod = modulesDict[card.moduleId] {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "book.closed")
-                                        .font(.system(size: 9, weight: .semibold))
-                                    Text("\(mod.code) • \(mod.name)")
-                                        .font(.caption2)
-                                        .bold()
-                                }
+        let cards = displayedManageCards
+        let allSelected = !cards.isEmpty && cards.allSatisfy { selectedCards.contains($0.id) }
+        
+        return VStack(spacing: 0) {
+            // Master-Detail Split View
+            HStack(spacing: 0) {
+                // Left Pane: Search, Sort, Question-Only Rendered LaTeX List & Footer
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        if onClose == nil && mode != .manage {
+                            Button(action: {
+                                commitPendingEditsIfValid()
+                                currentMode = .start
+                            }) {
+                                Image(systemName: "chevron.left")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .pointingHandCursor()
+                            .help("Back to Flashcards")
+                            .accessibilityLabel("Back to Flashcards")
+                        }
+                        
+                        // Search Field
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 12))
                                 .foregroundColor(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.secondary.opacity(0.08))
-                                .cornerRadius(4)
-                            }
                             
-                            HStack(alignment: .top, spacing: 6) {
-                                if card.isFlagged {
-                                    Image(systemName: "flag.fill")
-                                        .foregroundColor(.purple)
-                                        .font(.caption)
-                                        .padding(.top, 2)
-                                }
-                                Text("Q:").bold()
-                                if isLaTeX(card.front) {
-                                    LaTeXView(latex: card.front)
-                                        .frame(height: 50)
-                                } else {
-                                    Text(card.front)
-                                        .bold()
-                                }
-                            }
+                            TextField("Search flashcards...", text: $searchField)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12.5))
                             
-                            HStack(alignment: .top, spacing: 6) {
-                                Text("A:").foregroundColor(.secondary).font(.subheadline).bold()
-                                if isLaTeX(card.back) {
-                                    LaTeXView(latex: card.back)
-                                        .frame(height: 50)
-                                } else {
-                                    Text(card.back)
+                            if !searchField.isEmpty {
+                                Button(action: { searchField = "" }) {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 12))
                                         .foregroundColor(.secondary)
-                                        .font(.subheadline)
+                                }
+                                .buttonStyle(.plain)
+                                .pointingHandCursor()
+                                .accessibilityLabel("Clear search")
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity)
+                        .background(Color(NSColor.controlBackgroundColor))
+                        .cornerRadius(6)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+                        )
+                        
+                        Menu {
+                            ForEach(FlashcardSortOption.allCases) { opt in
+                                Button(action: {
+                                    manageSortRaw = opt.rawValue
+                                }) {
+                                    HStack {
+                                        Text(opt.rawValue)
+                                        if manageSortOption == opt {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.arrow.down")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("Sort")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(Color(NSColor.controlBackgroundColor))
+                            .cornerRadius(6)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+                            )
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                        .help("Sort: \(manageSortOption.rawValue)")
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 46)
+                    .background(Color(NSColor.controlBackgroundColor).opacity(0.45))
+                    
+                    Divider()
+                    
+                    if cards.isEmpty {
+                        VStack(spacing: 10) {
+                            Spacer()
+                            Image(systemName: "rectangle.stack.badge.minus")
+                                .font(.system(size: 32))
+                                .foregroundColor(.secondary.opacity(0.7))
+                            Text(allCards.isEmpty ? "No flashcards in this scope" : "No matching flashcards")
+                                .font(.subheadline)
+                                .bold()
+                                .foregroundColor(.secondary)
+                            if !searchField.isEmpty {
+                                Button("Clear Search") {
+                                    searchField = ""
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .pointingHandCursor()
+                            }
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding()
+                    } else {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                LazyVStack(spacing: 6) {
+                                    ForEach(cards) { card in
+                                        FlashcardManagerRowView(
+                                            card: card,
+                                            module: modulesDict[card.moduleId],
+                                            showModulePill: activeManageModuleId == nil,
+                                            isSelected: selectedCards.contains(card.id),
+                                            today: formatDate(Date()),
+                                            onSelect: {
+                                                handleManageRowClick(cardId: card.id, in: cards)
+                                            },
+                                            onToggleFlag: {
+                                                toggleFlagInManage(card: card)
+                                            },
+                                            onExport: {
+                                                exportCardsAsCSV([card])
+                                            },
+                                            onRequestDelete: {
+                                                pendingDeleteIds = [card.id]
+                                                showDeleteConfirmAlert = true
+                                            }
+                                        )
+                                        .id(card.id)
+                                    }
+                                }
+                                .padding(10)
+                            }
+                            .onChange(of: activeEditingCardId) { _, newId in
+                                if let targetId = newId {
+                                    withAnimation(.easeInOut(duration: 0.15)) {
+                                        proxy.scrollTo(targetId, anchor: .center)
+                                    }
                                 }
                             }
                         }
-                        .padding(.vertical, 4)
+                    }
+                    
+                    Divider()
+                    
+                    // Left Pane Footer
+                    HStack(spacing: 8) {
+                        Button(allSelected ? "Deselect All" : "Select All") {
+                            if allSelected {
+                                selectedCards.removeAll()
+                            } else {
+                                commitPendingEditsIfValid()
+                                selectedCards = Set(cards.map(\.id))
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(cards.isEmpty)
+                        .pointingHandCursor()
                         
                         Spacer()
                         
                         Button(action: {
-                            _ = DatabaseManager.shared.setFlashcardFlag(id: card.id, isFlagged: !card.isFlagged)
-                            loadAllCards()
+                            let exportPool = selectedCards.count > 1
+                                ? cards.filter { selectedCards.contains($0.id) }
+                                : cards
+                            exportCardsAsCSV(exportPool)
                         }) {
-                            Image(systemName: card.isFlagged ? "flag.fill" : "flag")
-                                .foregroundColor(card.isFlagged ? .purple : .secondary)
+                            Label(selectedCards.count > 1 ? "Export (\(selectedCards.count))" : "Export CSV", systemImage: "square.and.arrow.up")
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .accessibilityLabel(card.isFlagged ? "Unflag flashcard" : "Flag flashcard")
+                        .disabled(cards.isEmpty)
+                        .pointingHandCursor()
                         
-                        Button("Edit") {
-                            editingCard = card
+                        Button(action: {
+                            let targets = selectedCards.isEmpty
+                                ? (activeEditingCardId.map { [$0] } ?? [])
+                                : Array(selectedCards)
+                            guard !targets.isEmpty else { return }
+                            pendingDeleteIds = targets
+                            showDeleteConfirmAlert = true
+                        }) {
+                            Image(systemName: "trash")
+                                .foregroundColor(selectedCards.isEmpty && activeEditingCardId == nil ? .secondary : .red)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .accessibilityLabel(card.isFlagged ? "Unflag flashcard" : "Flag flashcard")
+                        .disabled(selectedCards.isEmpty && activeEditingCardId == nil)
+                        .pointingHandCursor()
+                        .help("Delete selected flashcard(s)")
+                        .accessibilityLabel("Delete selected flashcards")
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .background(Color(NSColor.controlBackgroundColor).opacity(0.4))
                 }
-            }
-            .listStyle(.bordered)
-            
-            HStack {
-                Button("Delete Selected") {
-                    deleteSelectedCards()
-                }
-                .buttonStyle(.bordered)
-                .foregroundColor(.red)
-                .disabled(selectedCards.isEmpty)
+                .frame(width: 340)
                 
-                Button("Edit Selected") {
-                    if let cardId = selectedCards.first, let card = allCards.first(where: { $0.id == cardId }) {
-                        editingCard = card
-                    }
-                }
-                .buttonStyle(.bordered)
-                .disabled(selectedCards.count != 1)
+                Divider()
                 
-                Button("Toggle Flag") {
-                    for cardId in selectedCards {
-                        if let card = allCards.first(where: { $0.id == cardId }) {
-                            _ = DatabaseManager.shared.setFlashcardFlag(id: card.id, isFlagged: !card.isFlagged)
-                        }
-                    }
-                    loadAllCards()
-                }
-                .buttonStyle(.bordered)
-                .disabled(selectedCards.isEmpty)
-                
-                Spacer()
-                
-                Button("Export Selected as CSV") {
-                    exportSelectedAsCSV()
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(selectedCards.isEmpty)
-            }
-            .padding()
-        }
-        .sheet(item: $editingCard) { card in
-            EditFlashcardSheetView(
-                card: card,
-                onSave: { newFront, newBack in
-                    _ = DatabaseManager.shared.updateFlashcard(
-                        id: card.id,
-                        front: newFront,
-                        back: newBack
-                    )
-                    loadAllCards()
-                    editingCard = nil
-                },
-                onCancel: {
-                    editingCard = nil
-                }
-            )
-        }
-    }
-    
-@MainActor
-struct EditFlashcardSheetView: View {
-    let card: Flashcard
-    let onSave: (String, String) -> Void
-    let onCancel: () -> Void
-    
-    @State private var frontText: String
-    @State private var backText: String
-    
-    @State private var isGeneratingFrontLatex: Bool = false
-    @State private var isGeneratingBackLatex: Bool = false
-    
-    @State private var showLatexHelper: Bool = false
-    @StateObject private var latexHelper = LaTeXHelperController()
-    
-    enum EditFocusField: Hashable {
-        case front
-        case back
-    }
-    @FocusState private var focusedField: EditFocusField?
-    
-    init(card: Flashcard, onSave: @escaping (String, String) -> Void, onCancel: @escaping () -> Void) {
-        self.card = card
-        self.onSave = onSave
-        self.onCancel = onCancel
-        _frontText = State(initialValue: card.front)
-        _backText = State(initialValue: card.back)
-    }
-    
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    Text("Edit Flashcard")
-                        .font(.title2)
-                        .bold()
-                    Spacer()
-                }
-                
-                // Front (Question) Section
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Front Content (Plain Text):")
-                            .bold()
-                        if isGeneratingFrontLatex {
+                // Right Pane: Inline Editor / Batch Actions / Empty State
+                Group {
+                    if selectedCards.count > 1 {
+                        FlashcardBatchActionsPane(
+                            selectedCount: selectedCards.count,
+                            modules: currentYearModules,
+                            targetModuleId: $batchTargetModuleId,
+                            onFlagAll: {
+                                setFlagForSelectedCards(true)
+                            },
+                            onUnflagAll: {
+                                setFlagForSelectedCards(false)
+                            },
+                            onMoveToModule: {
+                                moveSelectedCardsToModule(batchTargetModuleId)
+                            },
+                            onExportCSV: {
+                                let exportList = cards.filter { selectedCards.contains($0.id) }
+                                exportCardsAsCSV(exportList)
+                            },
+                            onRequestDelete: {
+                                pendingDeleteIds = Array(selectedCards)
+                                showDeleteConfirmAlert = true
+                            },
+                            onEditFirst: {
+                                if let firstCard = cards.first(where: { selectedCards.contains($0.id) }) {
+                                    selectedCards = [firstCard.id]
+                                }
+                            },
+                            onDone: { closeManageEditor() }
+                        )
+                    } else if let editing = activeEditingCard,
+                              let currentIndex = cards.firstIndex(where: { $0.id == editing.id }) {
+                        FlashcardInlineEditorPane(
+                            card: editing,
+                            cardIndex: currentIndex,
+                            totalCount: cards.count,
+                            frontText: $editFrontText,
+                            backText: $editBackText,
+                            focusedField: $manageFocusedField,
+                            hasUnsavedChanges: hasUnsavedEditChanges,
+                            justSaved: justSavedFeedback,
+                            isEditValid: isManageEditValid,
+                            isGeneratingFrontLatex: isGeneratingManageFrontLatex,
+                            isGeneratingBackLatex: isGeneratingManageBackLatex,
+                            today: formatDate(Date()),
+                            onPrev: { navigateManageCard(delta: -1) },
+                            onNext: { navigateManageCard(delta: 1) },
+                            onToggleFlag: { toggleFlagInManage(card: editing) },
+                            onRequestDelete: {
+                                pendingDeleteIds = [editing.id]
+                                showDeleteConfirmAlert = true
+                            },
+                            onOpenLatexHelper: { showManageLatexHelper = true },
+                            onRevert: { revertCurrentManageCard() },
+                            onSave: { saveCurrentManageCard() },
+                            onDone: { closeManageEditor() }
+                        )
+                    } else {
+                        VStack(spacing: 0) {
                             Spacer()
-                            HStack(spacing: 5) {
-                                ProgressView().controlSize(.small)
-                                Text("Generating LaTeX...")
-                                    .font(.caption)
+                            
+                            VStack(spacing: 12) {
+                                Image(systemName: "square.and.pencil")
+                                    .font(.system(size: 40))
+                                    .foregroundColor(.secondary.opacity(0.7))
+                                Text("Select a flashcard to edit")
+                                    .font(.headline)
+                                    .foregroundColor(.secondary)
+                                Text("Choose a card from the list on the left.")
+                                    .font(.subheadline)
                                     .foregroundColor(.secondary)
                             }
-                        }
-                    }
-                    TextEditor(text: $frontText)
-                        .font(.system(.body, design: .monospaced))
-                        .focused($focusedField, equals: .front)
-                        .frame(height: 75)
-                        .padding(4)
-                        .background(Color(NSColor.controlBackgroundColor))
-                        .cornerRadius(4)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4)
-                                .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
-                        )
-                    
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Front Rendered Preview:").font(.caption).bold().foregroundColor(.secondary)
-                        let clean = AILatexPlaceholder.cleanText(frontText)
-                        if !clean.isEmpty {
-                            if isLaTeX(clean) {
-                                LaTeXView(latex: clean)
-                                    .frame(height: 45)
-                            } else {
-                                Text(clean)
-                                    .font(.body)
-                                    .padding(8)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Color(NSColor.windowBackgroundColor))
-                                    .cornerRadius(6)
-                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.15), lineWidth: 1))
-                            }
-                        }
-                        if isGeneratingFrontLatex || AILatexPlaceholder.hasPlaceholder(frontText) {
-                            AILaTeXGeneratingView()
-                                .frame(height: 42)
-                        }
-                    }
-                }
-                
-                // Back (Answer) Section
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Back Content (Plain Text):")
-                            .bold()
-                        if isGeneratingBackLatex {
+                            .padding()
+                            
                             Spacer()
-                            HStack(spacing: 5) {
-                                ProgressView().controlSize(.small)
-                                Text("Generating LaTeX...")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+                            
+                            Divider()
+                            
+                            HStack {
+                                Spacer()
+                                Button("Done", action: closeManageEditor)
+                                    .buttonStyle(.borderedProminent)
+                                    .pointingHandCursor()
+                                    .keyboardShortcut(.return, modifiers: .command)
                             }
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 11)
+                            .background(Color(NSColor.controlBackgroundColor).opacity(0.45))
                         }
-                    }
-                    TextEditor(text: $backText)
-                        .font(.system(.body, design: .monospaced))
-                        .focused($focusedField, equals: .back)
-                        .frame(height: 75)
-                        .padding(4)
-                        .background(Color(NSColor.controlBackgroundColor))
-                        .cornerRadius(4)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4)
-                                .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
-                        )
-                    
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Back Rendered Preview:").font(.caption).bold().foregroundColor(.secondary)
-                        let clean = AILatexPlaceholder.cleanText(backText)
-                        if !clean.isEmpty {
-                            if isLaTeX(clean) {
-                                LaTeXView(latex: clean)
-                                    .frame(height: 45)
-                            } else {
-                                Text(clean)
-                                    .font(.body)
-                                    .padding(8)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Color(NSColor.windowBackgroundColor))
-                                    .cornerRadius(6)
-                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.15), lineWidth: 1))
-                            }
-                        }
-                        if isGeneratingBackLatex || AILatexPlaceholder.hasPlaceholder(backText) {
-                            AILaTeXGeneratingView()
-                                .frame(height: 42)
-                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(NSColor.windowBackgroundColor))
                     }
                 }
-                
-                HStack {
-                    Button("AI LaTeX Helper") {
-                        showLatexHelper = true
-                    }
-                    .buttonStyle(.bordered)
-                    
-                    Spacer()
-                    
-                    Button("Cancel") {
-                        onCancel()
-                    }
-                    .buttonStyle(.bordered)
-                    
-                    Button("Save Changes") {
-                        let trimmedFront = frontText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let trimmedBack = backText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        onSave(trimmedFront, trimmedBack)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(frontText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || backText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isGeneratingFrontLatex || isGeneratingBackLatex)
-                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .padding(24)
         }
-        .frame(width: 580, height: 560)
-        .sheet(isPresented: $showLatexHelper) {
+        .onChange(of: manageSortRaw) { _, _ in
+            guard currentMode == .manage else { return }
+            syncManageSelectionAfterDataChange()
+        }
+        .onChange(of: searchField) { _, _ in
+            guard currentMode == .manage else { return }
+            syncManageSelectionAfterDataChange()
+        }
+        .onChange(of: selectedCards) { _, newSelection in
+            guard currentMode == .manage else { return }
+            if newSelection.count == 1, let targetId = newSelection.first {
+                if targetId != activeEditingCardId {
+                    commitPendingEditsIfValid()
+                    loadCardIntoEditor(id: targetId)
+                }
+            } else if newSelection.count > 1 {
+                commitPendingEditsIfValid()
+                activeEditingCardId = nil
+                if batchTargetModuleId == 0 || !currentYearModules.contains(where: { $0.id == batchTargetModuleId }) {
+                    batchTargetModuleId = (activeModuleId.flatMap { id in currentYearModules.contains(where: { $0.id == id }) ? id : nil }) ?? currentYearModules.first?.id ?? 0
+                }
+            } else {
+                commitPendingEditsIfValid()
+                activeEditingCardId = nil
+            }
+        }
+        .alert(
+            pendingDeleteIds.count == 1 ? "Delete Flashcard?" : "Delete \(pendingDeleteIds.count) Flashcards?",
+            isPresented: $showDeleteConfirmAlert
+        ) {
+            Button("Delete", role: .destructive) {
+                performPendingDeletes()
+            }
+            Button("Cancel", role: .cancel) {
+                pendingDeleteIds.removeAll()
+            }
+        } message: {
+            Text("This permanently removes the selected flashcard\(pendingDeleteIds.count == 1 ? "" : "s") and cannot be undone.")
+        }
+        .sheet(isPresented: $showManageLatexHelper) {
             LaTeXHelperSheet(
-                isPresented: $showLatexHelper,
-                controller: latexHelper,
+                isPresented: $showManageLatexHelper,
+                controller: manageLatexHelper,
                 showCopyButton: false,
                 actions: [
                     LaTeXTargetAction(
@@ -2385,16 +2807,16 @@ struct EditFlashcardSheetView: View {
                         pendingTitle: "Paste to Front & Continue",
                         isProminent: false,
                         onWillQueueInBackground: {
-                            isGeneratingFrontLatex = true
-                            focusedField = .front
+                            isGeneratingManageFrontLatex = true
+                            manageFocusedField = .front
                         },
                         onComplete: { wrapped in
-                            AILatexPlaceholder.replaceOrAppend(in: &frontText, with: wrapped)
-                            isGeneratingFrontLatex = false
+                            AILatexPlaceholder.replaceOrAppend(in: &editFrontText, with: wrapped)
+                            isGeneratingManageFrontLatex = false
                             sendAppNotification(title: "LaTeX Ready", body: "AI generated equation inserted into flashcard.")
                         },
                         onFailure: { isMissingVision in
-                            cleanUpPendingPlaceholders()
+                            cleanUpPendingManagePlaceholders()
                             if isMissingVision {
                                 sendAppNotification(title: "Vision Model Missing", body: "Please configure or pull a vision model on your AI server.")
                             } else {
@@ -2408,16 +2830,16 @@ struct EditFlashcardSheetView: View {
                         pendingTitle: "Paste to Back & Continue",
                         isProminent: true,
                         onWillQueueInBackground: {
-                            isGeneratingBackLatex = true
-                            focusedField = .back
+                            isGeneratingManageBackLatex = true
+                            manageFocusedField = .back
                         },
                         onComplete: { wrapped in
-                            AILatexPlaceholder.replaceOrAppend(in: &backText, with: wrapped)
-                            isGeneratingBackLatex = false
+                            AILatexPlaceholder.replaceOrAppend(in: &editBackText, with: wrapped)
+                            isGeneratingManageBackLatex = false
                             sendAppNotification(title: "LaTeX Ready", body: "AI generated equation inserted into flashcard.")
                         },
                         onFailure: { isMissingVision in
-                            cleanUpPendingPlaceholders()
+                            cleanUpPendingManagePlaceholders()
                             if isMissingVision {
                                 sendAppNotification(title: "Vision Model Missing", body: "Please configure or pull a vision model on your AI server.")
                             } else {
@@ -2430,41 +2852,208 @@ struct EditFlashcardSheetView: View {
         }
     }
     
-    private func cleanUpPendingPlaceholders() {
-        self.isGeneratingFrontLatex = false
-        self.isGeneratingBackLatex = false
-        self.frontText = AILatexPlaceholder.cleanText(self.frontText)
-        self.backText = AILatexPlaceholder.cleanText(self.backText)
+    private func handleManageRowClick(cardId: Int, in cards: [Flashcard]) {
+        let modifiers = NSEvent.modifierFlags
+        if modifiers.contains(.command) {
+            if selectedCards.contains(cardId) {
+                selectedCards.remove(cardId)
+            } else {
+                selectedCards.insert(cardId)
+            }
+        } else if modifiers.contains(.shift),
+                  let anchorId = activeEditingCardId ?? selectedCards.first,
+                  let anchorIdx = cards.firstIndex(where: { $0.id == anchorId }),
+                  let targetIdx = cards.firstIndex(where: { $0.id == cardId }) {
+            let lower = min(anchorIdx, targetIdx)
+            let upper = max(anchorIdx, targetIdx)
+            selectedCards = Set(cards[lower...upper].map(\.id))
+        } else {
+            selectedCards = [cardId]
+        }
     }
-}
     
     private func loadAllCards() {
-        let query = searchField.trimmingCharacters(in: .whitespacesAndNewlines)
-        let targetModId = (currentMode == .manage || isExamMode) ? activeModuleId : nil
-        let targetYear = (currentMode == .manage || isExamMode) ? nil : activeYear
-        let cards = DatabaseManager.shared.getFlashcards(forYear: targetYear, forModuleId: targetModId)
-        
-        if query.isEmpty {
-            self.allCards = cards
+        if currentMode == .manage {
+            if let modId = activeManageModuleId {
+                self.allCards = DatabaseManager.shared.getFlashcards(forYear: nil, forModuleId: modId)
+            } else {
+                self.allCards = DatabaseManager.shared.getFlashcards(forYear: activeYear, forModuleId: nil)
+            }
         } else {
-            self.allCards = cards.filter {
-                $0.front.lowercased().contains(query.lowercased()) ||
-                $0.back.lowercased().contains(query.lowercased())
+            let targetModId = isExamMode ? activeModuleId : nil
+            let targetYear = isExamMode ? nil : activeYear
+            self.allCards = DatabaseManager.shared.getFlashcards(forYear: targetYear, forModuleId: targetModId, excludeCompletedExams: true)
+        }
+    }
+    
+    private func loadCardIntoEditor(id: Int) {
+        guard let card = allCards.first(where: { $0.id == id }) else {
+            activeEditingCardId = nil
+            return
+        }
+        activeEditingCardId = card.id
+        editFrontText = card.front
+        editBackText = card.back
+        originalFrontText = card.front
+        originalBackText = card.back
+        justSavedFeedback = false
+    }
+    
+    private func syncManageSelectionAfterDataChange() {
+        let cards = displayedManageCards
+        let visibleIds = Set(cards.map(\.id))
+        let filteredSelection = selectedCards.intersection(visibleIds)
+        
+        if filteredSelection != selectedCards {
+            selectedCards = filteredSelection
+        }
+        
+        if selectedCards.isEmpty {
+            if let firstId = cards.first?.id {
+                selectedCards = [firstId]
+                loadCardIntoEditor(id: firstId)
+            } else {
+                activeEditingCardId = nil
+            }
+        } else if selectedCards.count == 1, let onlyId = selectedCards.first {
+            if activeEditingCardId != onlyId {
+                loadCardIntoEditor(id: onlyId)
             }
         }
     }
     
-    private func deleteSelectedCards() {
-        for cardId in selectedCards {
-            _ = DatabaseManager.shared.deleteFlashcard(id: cardId)
+    private func commitPendingEditsIfValid() {
+        guard let cardId = activeEditingCardId,
+              hasUnsavedEditChanges,
+              isManageEditValid else { return }
+        let trimmedFront = editFrontText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBack = editBackText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedFront.isEmpty, !trimmedBack.isEmpty else { return }
+        
+        if DatabaseManager.shared.updateFlashcard(id: cardId, front: trimmedFront, back: trimmedBack) {
+            originalFrontText = trimmedFront
+            originalBackText = trimmedBack
+            editFrontText = trimmedFront
+            editBackText = trimmedBack
+            loadAllCards()
         }
-        selectedCards.removeAll()
-        loadAllCards()
     }
     
-    private func exportSelectedAsCSV() {
-        let selectedList = allCards.filter { selectedCards.contains($0.id) }
-        guard !selectedList.isEmpty else { return }
+    private func saveCurrentManageCard() {
+        guard let cardId = activeEditingCardId, isManageEditValid else { return }
+        let trimmedFront = editFrontText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBack = editBackText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedFront.isEmpty, !trimmedBack.isEmpty else { return }
+        
+        if hasUnsavedEditChanges {
+            _ = DatabaseManager.shared.updateFlashcard(id: cardId, front: trimmedFront, back: trimmedBack)
+            originalFrontText = trimmedFront
+            originalBackText = trimmedBack
+            editFrontText = trimmedFront
+            editBackText = trimmedBack
+            loadAllCards()
+        }
+        
+        justSavedFeedback = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+            justSavedFeedback = false
+        }
+    }
+    
+    private func revertCurrentManageCard() {
+        editFrontText = originalFrontText
+        editBackText = originalBackText
+        justSavedFeedback = false
+    }
+    
+    private func navigateManageCard(delta: Int) {
+        let cards = displayedManageCards
+        guard !cards.isEmpty else { return }
+        commitPendingEditsIfValid()
+        
+        let currentIdx = cards.firstIndex(where: { $0.id == activeEditingCardId }) ?? 0
+        let nextIdx = max(0, min(cards.count - 1, currentIdx + delta))
+        let targetId = cards[nextIdx].id
+        selectedCards = [targetId]
+        loadCardIntoEditor(id: targetId)
+    }
+    
+    private func closeManageEditor() {
+        commitPendingEditsIfValid()
+        if let onClose = onClose {
+            onClose()
+        } else {
+            currentMode = .start
+        }
+    }
+    
+    private func toggleFlagInManage(card: Flashcard) {
+        _ = DatabaseManager.shared.setFlashcardFlag(id: card.id, isFlagged: !card.isFlagged)
+        loadAllCards()
+        syncManageSelectionAfterDataChange()
+    }
+    
+    private func setFlagForSelectedCards(_ flagged: Bool) {
+        for cardId in selectedCards {
+            _ = DatabaseManager.shared.setFlashcardFlag(id: cardId, isFlagged: flagged)
+        }
+        loadAllCards()
+        syncManageSelectionAfterDataChange()
+    }
+    
+    private func moveSelectedCardsToModule(_ moduleId: Int) {
+        guard moduleId != 0 else { return }
+        for cardId in selectedCards {
+            _ = DatabaseManager.shared.updateFlashcardModule(id: cardId, moduleId: moduleId)
+        }
+        loadAllCards()
+        syncManageSelectionAfterDataChange()
+    }
+    
+    private func performPendingDeletes() {
+        let idsToDelete = pendingDeleteIds
+        pendingDeleteIds.removeAll()
+        guard !idsToDelete.isEmpty else { return }
+        
+        let currentCards = displayedManageCards
+        let nextCandidateId: Int? = {
+            if idsToDelete.count == 1, let singleId = idsToDelete.first,
+               let idx = currentCards.firstIndex(where: { $0.id == singleId }) {
+                if idx + 1 < currentCards.count {
+                    return currentCards[idx + 1].id
+                } else if idx - 1 >= 0 {
+                    return currentCards[idx - 1].id
+                }
+            }
+            return nil
+        }()
+        
+        for cardId in idsToDelete {
+            _ = DatabaseManager.shared.deleteFlashcard(id: cardId)
+            selectedCards.remove(cardId)
+            if activeEditingCardId == cardId {
+                activeEditingCardId = nil
+            }
+        }
+        
+        loadAllCards()
+        if let candidate = nextCandidateId, displayedManageCards.contains(where: { $0.id == candidate }) {
+            selectedCards = [candidate]
+            loadCardIntoEditor(id: candidate)
+        } else {
+            syncManageSelectionAfterDataChange()
+        }
+    }
+    
+    private func cleanUpPendingManagePlaceholders() {
+        self.isGeneratingManageFrontLatex = false
+        self.isGeneratingManageBackLatex = false
+        self.editFrontText = AILatexPlaceholder.cleanText(self.editFrontText)
+        self.editBackText = AILatexPlaceholder.cleanText(self.editBackText)
+    }
+    
+    private func exportCardsAsCSV(_ cardsToExport: [Flashcard]) {
+        guard !cardsToExport.isEmpty else { return }
         
         let savePanel = NSSavePanel()
         savePanel.allowedContentTypes = [.commaSeparatedText]
@@ -2474,7 +3063,7 @@ struct EditFlashcardSheetView: View {
         savePanel.begin { response in
             if response == .OK, let url = savePanel.url {
                 var csvText = ""
-                for card in selectedList {
+                for card in cardsToExport {
                     let front = card.front.replacingOccurrences(of: "\"", with: "\"\"")
                     let back = card.back.replacingOccurrences(of: "\"", with: "\"\"")
                     csvText += "\"\(front)\",\"\(back)\"\n"
@@ -2516,15 +3105,16 @@ struct EditFlashcardSheetView: View {
             Divider()
             
             let targetModId = isExamMode ? activeModuleId : nil
+            let targetYear = isExamMode ? nil : activeYear
             switch popup {
             case .weeklyAvgTime:
                 WeeklyAvgTimeChartView(moduleId: targetModId)
             case .dueProjection:
-                DueProjectionChartView(moduleId: targetModId)
+                DueProjectionChartView(year: targetYear, moduleId: targetModId, excludeCompletedExams: true)
             case .easeDistribution:
                 EaseDistributionChartView(allCards: allCards)
             case .cumulativeCreated:
-                CumulativeCreatedChartView(moduleId: targetModId, allCards: allCards)
+                CumulativeCreatedChartView(year: targetYear, moduleId: targetModId, excludeCompletedExams: true, allCards: allCards)
             }
         }
         .padding(24)
@@ -2596,7 +3186,9 @@ struct WeeklyAvgTimeChartView: View {
 
 @MainActor
 struct DueProjectionChartView: View {
+    var year: Int? = nil
     let moduleId: Int?
+    var excludeCompletedExams: Bool = true
     
     @State private var projections: [(dayLabel: String, dateString: String, count: Int)] = []
     
@@ -2640,7 +3232,7 @@ struct DueProjectionChartView: View {
             .cornerRadius(10)
         }
         .onAppear {
-            projections = DatabaseManager.shared.getDueProjection(moduleId: moduleId)
+            projections = DatabaseManager.shared.getDueProjection(forYear: year, moduleId: moduleId, excludeCompletedExams: excludeCompletedExams)
         }
     }
 }
@@ -2711,7 +3303,9 @@ struct EaseDistributionChartView: View {
 
 @MainActor
 struct CumulativeCreatedChartView: View {
+    var year: Int? = nil
     let moduleId: Int?
+    var excludeCompletedExams: Bool = true
     let allCards: [Flashcard]
     
     @State private var cumulativeData: [(dateLabel: String, count: Int)] = []
@@ -2760,7 +3354,506 @@ struct CumulativeCreatedChartView: View {
             }
         }
         .onAppear {
-            cumulativeData = DatabaseManager.shared.getCumulativeCardsCreated(moduleId: moduleId)
+            cumulativeData = DatabaseManager.shared.getCumulativeCardsCreated(forYear: year, moduleId: moduleId, excludeCompletedExams: excludeCompletedExams)
         }
+    }
+}
+
+// MARK: - Flashcard Manager Split-Pane Subviews
+
+@MainActor
+struct FlashcardManagerRowView: View {
+    let card: Flashcard
+    let module: Module?
+    let showModulePill: Bool
+    let isSelected: Bool
+    let today: String
+    let onSelect: () -> Void
+    let onToggleFlag: () -> Void
+    let onExport: () -> Void
+    let onRequestDelete: () -> Void
+    
+    var body: some View {
+        let cleanFront = AILatexPlaceholder.cleanText(card.front)
+        
+        VStack(alignment: .leading, spacing: 6) {
+            if (showModulePill && module != nil) || card.isFlagged {
+                HStack(spacing: 6) {
+                    if showModulePill, let mod = module {
+                        Text(mod.code)
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                            .foregroundColor(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.12))
+                            .cornerRadius(4)
+                    }
+                    
+                    if card.isFlagged {
+                        Image(systemName: "flag.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.purple)
+                    }
+                    
+                    Spacer()
+                }
+            }
+            
+            if cleanFront.isEmpty {
+                Text("(Empty question)")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+            } else if isLaTeX(cleanFront) {
+                LaTeXView(latex: cleanFront)
+                    .allowsHitTesting(false)
+            } else {
+                Text(cleanFront)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(.primary)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            
+            Text("Created: \(FlashcardDeckOrganizer.formatCardDate(card.createdDate, fallbackDate: today))")
+                .font(.system(size: 10))
+                .monospacedDigit()
+                .foregroundColor(.secondary.opacity(0.85))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(isSelected ? Color.accentColor.opacity(0.14) : Color(NSColor.controlBackgroundColor).opacity(0.55))
+        .cornerRadius(8)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(isSelected ? Color.accentColor.opacity(0.55) : Color.secondary.opacity(0.14), lineWidth: isSelected ? 1.5 : 1)
+        )
+        .clipped()
+        .contentShape(Rectangle())
+        .pointingHandCursor()
+        .onTapGesture {
+            onSelect()
+        }
+        .contextMenu {
+            Button(card.isFlagged ? "Unflag Card" : "Flag Card") {
+                onToggleFlag()
+            }
+            Button("Export as CSV") {
+                onExport()
+            }
+            Divider()
+            Button("Delete Card...", role: .destructive) {
+                onRequestDelete()
+            }
+        }
+    }
+}
+
+@MainActor
+struct FlashcardInlineEditorPane: View {
+    let card: Flashcard
+    let cardIndex: Int
+    let totalCount: Int
+    @Binding var frontText: String
+    @Binding var backText: String
+    var focusedField: FocusState<FlashcardsView.FocusField?>.Binding
+    let hasUnsavedChanges: Bool
+    let justSaved: Bool
+    let isEditValid: Bool
+    let isGeneratingFrontLatex: Bool
+    let isGeneratingBackLatex: Bool
+    let today: String
+    let onPrev: () -> Void
+    let onNext: () -> Void
+    let onToggleFlag: () -> Void
+    let onRequestDelete: () -> Void
+    let onOpenLatexHelper: () -> Void
+    let onRevert: () -> Void
+    let onSave: () -> Void
+    let onDone: () -> Void
+    
+    var body: some View {
+        VStack(spacing: 0) {
+            // Pinned Editor Header
+            HStack(spacing: 10) {
+                HStack(spacing: 4) {
+                    Button(action: onPrev) {
+                        Image(systemName: "chevron.left")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(cardIndex <= 0)
+                    .pointingHandCursor()
+                    .keyboardShortcut("[", modifiers: .command)
+                    .help("Previous card (Cmd+[)")
+                    .accessibilityLabel("Previous card")
+                    
+                    Text("Card \(cardIndex + 1) of \(totalCount)")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(.secondary)
+                        .padding(.horizontal, 6)
+                    
+                    Button(action: onNext) {
+                        Image(systemName: "chevron.right")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(cardIndex >= totalCount - 1)
+                    .pointingHandCursor()
+                    .keyboardShortcut("]", modifiers: .command)
+                    .help("Next card (Cmd+])")
+                    .accessibilityLabel("Next card")
+                }
+                
+                if hasUnsavedChanges {
+                    Text("Unsaved")
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .foregroundColor(.orange)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.orange.opacity(0.14))
+                        .cornerRadius(6)
+                } else if justSaved {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 10))
+                        Text("Saved")
+                            .font(.system(size: 10, weight: .bold, design: .rounded))
+                    }
+                    .foregroundColor(.green)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.green.opacity(0.14))
+                    .cornerRadius(6)
+                }
+                
+                Spacer()
+                
+                Button(action: onToggleFlag) {
+                    HStack(spacing: 4) {
+                        Image(systemName: card.isFlagged ? "flag.fill" : "flag")
+                        Text(card.isFlagged ? "Flagged" : "Flag")
+                    }
+                    .foregroundColor(card.isFlagged ? .purple : .secondary)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .tint(card.isFlagged ? .purple : nil)
+                .pointingHandCursor()
+                .accessibilityLabel(card.isFlagged ? "Unflag flashcard" : "Flag flashcard")
+                
+                Button(action: onRequestDelete) {
+                    Image(systemName: "trash")
+                        .foregroundColor(.red)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .pointingHandCursor()
+                .help("Delete this flashcard")
+                .accessibilityLabel("Delete flashcard")
+            }
+            .padding(.horizontal, 18)
+            .frame(height: 46)
+            .background(Color(NSColor.controlBackgroundColor).opacity(0.45))
+            
+            Divider()
+            
+            // Scrollable Editor Body
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // Compact Card Metadata Strip
+                    HStack(spacing: 14) {
+                        Text("Next Review: \(FlashcardDeckOrganizer.formatCardDate(card.nextReviewDate, fallbackDate: today))")
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundColor(.secondary)
+                        
+                        Text(String(format: "Interval: %.1fd", card.interval))
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundColor(.secondary)
+                        
+                        Text(String(format: "Ease: %.2f", card.easeFactor))
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundColor(.secondary)
+                        
+                        Text("Reviews: \(card.repetitions)")
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundColor(.secondary)
+                        
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
+                    .cornerRadius(8)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.secondary.opacity(0.12), lineWidth: 1)
+                    )
+                    
+                    // Question (Front) Section
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Question (Front)")
+                                .font(.headline)
+                            Spacer()
+                            if isGeneratingFrontLatex {
+                                HStack(spacing: 5) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Generating LaTeX...")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        
+                        TextEditor(text: $frontText)
+                            .font(.system(.body, design: .monospaced))
+                            .focused(focusedField, equals: .front)
+                            .onKeyPress(.tab) {
+                                focusedField.wrappedValue = .back
+                                return .handled
+                            }
+                            .frame(height: 84)
+                            .padding(6)
+                            .background(Color(NSColor.controlBackgroundColor))
+                            .cornerRadius(8)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(focusedField.wrappedValue == .front ? Color.blue.opacity(0.6) : Color.secondary.opacity(0.22), lineWidth: 1)
+                            )
+                        
+                        Text("Rendered Preview")
+                            .font(.caption)
+                            .bold()
+                            .foregroundColor(.secondary)
+                        
+                        FlashcardRenderedPreviewBox(
+                            rawText: frontText,
+                            isGenerating: isGeneratingFrontLatex
+                        )
+                    }
+                    .padding(14)
+                    .background(Color(NSColor.controlBackgroundColor).opacity(0.35))
+                    .cornerRadius(10)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(Color.secondary.opacity(0.12), lineWidth: 1)
+                    )
+                    
+                    // Answer (Back) Section
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Answer (Back)")
+                                .font(.headline)
+                            Spacer()
+                            if isGeneratingBackLatex {
+                                HStack(spacing: 5) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Generating LaTeX...")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                            }
+                        }
+                        
+                        TextEditor(text: $backText)
+                            .font(.system(.body, design: .monospaced))
+                            .focused(focusedField, equals: .back)
+                            .onKeyPress(.tab) {
+                                focusedField.wrappedValue = .front
+                                return .handled
+                            }
+                            .frame(height: 110)
+                            .padding(6)
+                            .background(Color(NSColor.controlBackgroundColor))
+                            .cornerRadius(8)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(focusedField.wrappedValue == .back ? Color.blue.opacity(0.6) : Color.secondary.opacity(0.22), lineWidth: 1)
+                            )
+                        
+                        Text("Rendered Preview")
+                            .font(.caption)
+                            .bold()
+                            .foregroundColor(.secondary)
+                        
+                        FlashcardRenderedPreviewBox(
+                            rawText: backText,
+                            isGenerating: isGeneratingBackLatex
+                        )
+                    }
+                    .padding(14)
+                    .background(Color(NSColor.controlBackgroundColor).opacity(0.35))
+                    .cornerRadius(10)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .stroke(Color.secondary.opacity(0.12), lineWidth: 1)
+                    )
+                }
+                .padding(18)
+            }
+            .background(Color(NSColor.windowBackgroundColor))
+            
+            Divider()
+            
+            // Pinned Action Footer
+            HStack(spacing: 10) {
+                Button(action: onOpenLatexHelper) {
+                    Label("LaTeX Helper", systemImage: "textformat.math")
+                }
+                .buttonStyle(.bordered)
+                .pointingHandCursor()
+                
+                Spacer()
+                
+                if hasUnsavedChanges {
+                    Button("Revert", action: onRevert)
+                        .buttonStyle(.bordered)
+                        .pointingHandCursor()
+                }
+                
+                Button("Save", action: onSave)
+                    .buttonStyle(.bordered)
+                    .disabled(!hasUnsavedChanges || !isEditValid)
+                    .pointingHandCursor()
+                    .keyboardShortcut("s", modifiers: .command)
+                
+                Button("Done", action: onDone)
+                    .buttonStyle(.borderedProminent)
+                    .pointingHandCursor()
+                    .keyboardShortcut(.return, modifiers: .command)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 11)
+            .background(Color(NSColor.controlBackgroundColor).opacity(0.45))
+        }
+    }
+}
+
+@MainActor
+struct FlashcardBatchActionsPane: View {
+    let selectedCount: Int
+    let modules: [Module]
+    @Binding var targetModuleId: Int
+    let onFlagAll: () -> Void
+    let onUnflagAll: () -> Void
+    let onMoveToModule: () -> Void
+    let onExportCSV: () -> Void
+    let onRequestDelete: () -> Void
+    let onEditFirst: () -> Void
+    let onDone: () -> Void
+    
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 20) {
+                Spacer()
+                
+                Image(systemName: "square.stack.3d.up.fill")
+                    .font(.system(size: 44))
+                    .foregroundColor(.blue)
+                
+                Text("\(selectedCount) Flashcards Selected")
+                    .font(.title2)
+                    .bold()
+                
+                Text("Perform batch actions on all selected cards or jump back to editing a single card.")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
+                
+                VStack(spacing: 12) {
+                    HStack(spacing: 10) {
+                        Button(action: onFlagAll) {
+                            Label("Flag All", systemImage: "flag.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(.purple)
+                        .pointingHandCursor()
+                        
+                        Button(action: onUnflagAll) {
+                            Label("Unflag All", systemImage: "flag.slash")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .pointingHandCursor()
+                    }
+                    
+                    if !modules.isEmpty {
+                        HStack(spacing: 8) {
+                            Picker("Move to Module", selection: $targetModuleId) {
+                                ForEach(modules) { mod in
+                                    Text("\(mod.code) • \(mod.name)").tag(mod.id)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                            .labelsHidden()
+                            
+                            Button("Move", action: onMoveToModule)
+                                .buttonStyle(.bordered)
+                                .disabled(targetModuleId == 0)
+                                .pointingHandCursor()
+                        }
+                    }
+                    
+                    HStack(spacing: 10) {
+                        Button(action: onExportCSV) {
+                            Label("Export Selected CSV", systemImage: "square.and.arrow.up")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .pointingHandCursor()
+                        
+                        Button(role: .destructive, action: onRequestDelete) {
+                            Label("Delete Selected...", systemImage: "trash")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                        .foregroundColor(.red)
+                        .pointingHandCursor()
+                    }
+                    
+                    Button("Edit First Selected Card", action: onEditFirst)
+                        .buttonStyle(.plain)
+                        .foregroundColor(.blue)
+                        .font(.subheadline)
+                        .padding(.top, 4)
+                        .pointingHandCursor()
+                }
+                .frame(maxWidth: 380)
+                .padding(20)
+                .background(Color(NSColor.controlBackgroundColor).opacity(0.5))
+                .cornerRadius(12)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.secondary.opacity(0.15), lineWidth: 1)
+                )
+                
+                Spacer()
+            }
+            .padding()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            
+            Divider()
+            
+            HStack {
+                Spacer()
+                Button("Done", action: onDone)
+                    .buttonStyle(.borderedProminent)
+                    .pointingHandCursor()
+                    .keyboardShortcut(.return, modifiers: .command)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 11)
+            .background(Color(NSColor.controlBackgroundColor).opacity(0.45))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(NSColor.windowBackgroundColor))
     }
 }

@@ -18,6 +18,7 @@ struct ModuleManagerView: View {
     @State private var yearEntry: Int = 1
     @State private var hasTestDate: Bool = false
     @State private var testDateEntry: Date = Date()
+    @State private var examCompletedEntry: Bool = false
     
     var body: some View {
         VStack(spacing: 0) {
@@ -65,18 +66,56 @@ struct ModuleManagerView: View {
                         .foregroundColor(.secondary)
                         .frame(width: 50, alignment: .leading)
                     
-                    HStack(spacing: 4) {
-                        Image(systemName: "calendar")
-                            .font(.caption)
-                            .foregroundColor(m.testDate.isEmpty ? .secondary.opacity(0.6) : .orange)
-                        Text(m.testDateFormattedDateOnly)
-                            .font(.caption)
-                            .foregroundColor(m.testDate.isEmpty ? .secondary : .primary)
+                    if m.isExamDone {
+                        let reasonText = m.testDate.isEmpty
+                            ? "Marked completed"
+                            : "\(m.testDateFormattedDateOnly) (\(m.daysRemainingFormatted))"
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundColor(.green)
+                            Text("Exam Done")
+                                .font(.caption)
+                                .bold()
+                                .foregroundColor(.green)
+                        }
+                        .frame(width: 120, alignment: .trailing)
+                        .help("\(reasonText) • Excluded from Flashcards & Problems practice")
+                    } else {
+                        HStack(spacing: 4) {
+                            Image(systemName: "calendar")
+                                .font(.caption)
+                                .foregroundColor(m.testDate.isEmpty ? .secondary.opacity(0.6) : .orange)
+                            Text(m.testDateFormattedDateOnly)
+                                .font(.caption)
+                                .foregroundColor(m.testDate.isEmpty ? .secondary : .primary)
+                        }
+                        .frame(width: 120, alignment: .trailing)
+                        .help(m.testDate.isEmpty ? "No Exam Set" : "\(m.testDateFormattedDateOnly) (\(m.daysRemainingFormatted))")
                     }
-                    .frame(width: 120, alignment: .trailing)
-                    .help(m.testDate.isEmpty ? "No Exam Set" : "\(m.testDateFormattedDateOnly) (\(m.daysRemainingFormatted))")
                 }
                 .tag(m)
+                .contextMenu {
+                    if !m.isExamDone {
+                        Button("Mark Exam Completed") {
+                            if DatabaseManager.shared.setModuleExamCompleted(id: m.id, completed: true) {
+                                loadModules()
+                                onRefresh()
+                            }
+                        }
+                    } else if m.examCompleted && !m.isExamDatePassed() {
+                        Button("Re-enable for Study") {
+                            if DatabaseManager.shared.setModuleExamCompleted(id: m.id, completed: false) {
+                                loadModules()
+                                onRefresh()
+                            }
+                        }
+                    }
+                    Button("Edit Module...") {
+                        selectedModule = m
+                        openEditDialog()
+                    }
+                }
             }
             .listStyle(.inset)
             .frame(minHeight: 250)
@@ -163,6 +202,14 @@ struct ModuleManagerView: View {
                 if hasTestDate {
                     DatePicker("Exam Date & Time:", selection: $testDateEntry, displayedComponents: [.date, .hourAndMinute])
                 }
+                
+                Toggle("Exam Completed", isOn: $examCompletedEntry)
+                
+                if hasTestDate && testDateEntry <= Date() && !examCompletedEntry {
+                    Text("Exam date has passed — this module is automatically excluded from Flashcards and Problems practice.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
             }
             .padding(.vertical, 10)
             
@@ -183,7 +230,7 @@ struct ModuleManagerView: View {
             }
         }
         .padding(20)
-        .frame(width: 420, height: hasTestDate ? 320 : 280)
+        .frame(width: 420, height: hasTestDate ? 370 : 320)
     }
     
     // MARK: - Logic functions
@@ -208,6 +255,7 @@ struct ModuleManagerView: View {
         semesterEntry = 1
         hasTestDate = false
         testDateEntry = Date()
+        examCompletedEntry = false
         
         if yearFilter != "All Years",
            let numStr = yearFilter.components(separatedBy: " ").dropFirst().first,
@@ -235,6 +283,7 @@ struct ModuleManagerView: View {
         nameEntry = m.name
         semesterEntry = m.semester
         yearEntry = m.year
+        examCompletedEntry = m.examCompleted
         
         if let date = Self.parseExamDate(m.testDate) {
             testDateEntry = date
@@ -261,9 +310,9 @@ struct ModuleManagerView: View {
         
         let success: Bool
         if let editing = editingModule {
-            success = DatabaseManager.shared.updateModule(id: editing.id, code: code, name: name, semester: semesterEntry, year: yearEntry, testDate: testDateStr)
+            success = DatabaseManager.shared.updateModule(id: editing.id, code: code, name: name, semester: semesterEntry, year: yearEntry, testDate: testDateStr, examCompleted: examCompletedEntry)
         } else {
-            success = DatabaseManager.shared.addModule(code: code, name: name, semester: semesterEntry, year: yearEntry, testDate: testDateStr)
+            success = DatabaseManager.shared.addModule(code: code, name: name, semester: semesterEntry, year: yearEntry, testDate: testDateStr, examCompleted: examCompletedEntry)
         }
         
         if success {

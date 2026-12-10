@@ -13,7 +13,7 @@ VERSION_FILE="${SRC_DIR}/VERSION"
 if [ -f "${VERSION_FILE}" ]; then
     APP_VERSION="$(tr -d '[:space:]' < "${VERSION_FILE}")"
 else
-    APP_VERSION="1.0.3"
+    APP_VERSION="1.0.4"
 fi
 
 if [ -z "$SDKROOT" ] && [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]; then

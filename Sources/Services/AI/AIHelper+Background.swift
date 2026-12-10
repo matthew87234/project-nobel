@@ -380,6 +380,7 @@ extension AIHelper {
             \(solution)
             
             Break it down into at least 2 and at most 6 distinct, sequential, and actionable steps.
+            CRITICAL FIDELITY RULE: Follow the exact mathematical method, proof strategy, intermediate equations, notations, physical/dimensional checks, and numerical values in the Full Solution above. Do NOT substitute an alternative derivation method or invent unstated assumptions.
             ALWAYS wrap all math formulas, variables, and math symbols inside each step in standard single dollar signs (e.g. $F = ma$, $q$, $\\theta$). Never leave them without delimiters.
             Format the output strictly as a list with each step starting with 'Step X:' (e.g. 'Step 1: Calculate the charge...', 'Step 2: Find the electric field...').
             Do NOT include introduction, general filler, or raw markdown lists. Output only the steps.
@@ -407,56 +408,31 @@ extension AIHelper {
             
             let allCards = DatabaseManager.shared.getFlashcards(forModuleId: moduleId)
             // Strict exclusion: exclude flagged cards (reserved for QA/editing) and trivial/overly basic cards
-            let eligibleCards = allCards.filter { card in
-                if card.isFlagged { return false }
-                let trimmedFront = card.front.trimmingCharacters(in: .whitespacesAndNewlines)
-                let trimmedBack = card.back.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmedFront.count < 8 || trimmedBack.count < 3 { return false }
-                return true
-            }
-            let cardPool = eligibleCards.isEmpty ? allCards : eligibleCards
-            self.logToFile("[AI Helper LOG] Total eligible non-flagged cards found for module \(moduleCode): \(cardPool.count)")
+            let nonFlaggedPool = allCards.filter { !$0.isFlagged }
+            let candidatePool = nonFlaggedPool.isEmpty ? allCards : nonFlaggedPool
+            let candidatePairs = PreExamEngine.buildAICurationCandidates(from: allCards, bucketCount: 5, maxCandidates: 50)
+            self.logToFile("[AI Helper LOG] Total eligible non-flagged cards found for module \(moduleCode): \(candidatePool.count); sampled \(candidatePairs.count) candidates across semester buckets.")
             
-            guard !cardPool.isEmpty else {
+            guard !candidatePairs.isEmpty else {
                 return
             }
             
-            // Stratified Semester Sampling across creation/ID spectrum to ensure equal representation of early, mid, and late lectures
-            let candidates: [Flashcard]
-            if cardPool.count <= 50 {
-                candidates = cardPool.shuffled()
-            } else {
-                let sortedById = cardPool.sorted(by: { $0.id < $1.id })
-                let bucketCount = 5
-                let chunkSize = max(1, sortedById.count / bucketCount)
-                var sampled: [Flashcard] = []
-                for i in 0..<bucketCount {
-                    let start = i * chunkSize
-                    let end = (i == bucketCount - 1) ? sortedById.count : min((i + 1) * chunkSize, sortedById.count)
-                    if start < end {
-                        let bucketSlice = Array(sortedById[start..<end])
-                        let bucketHard = bucketSlice.sorted(by: { $0.easeFactor < $1.easeFactor }).prefix(5)
-                        let bucketRandom = bucketSlice.filter { c in !bucketHard.contains(where: { $0.id == c.id }) }.shuffled().prefix(5)
-                        sampled.append(contentsOf: bucketHard)
-                        sampled.append(contentsOf: bucketRandom)
-                    }
-                }
-                candidates = sampled.shuffled()
-            }
-            
             var cardSummaries: [[String: Any]] = []
-            for c in candidates {
+            for pair in candidatePairs {
+                let c = pair.card
                 cardSummaries.append([
                     "id": c.id,
+                    "semesterBucket": pair.bucket,
                     "front": String(c.front.prefix(150)),
                     "back": String(c.back.prefix(150)),
-                    "easeFactor": c.easeFactor
+                    "easeFactor": c.easeFactor,
+                    "repetitions": c.repetitions
                 ])
             }
             
             guard let jsonData = try? JSONSerialization.data(withJSONObject: cardSummaries, options: []),
                   let jsonString = String(data: jsonData, encoding: .utf8) else {
-                let fallback = Array(candidates.shuffled().prefix(25)).map(\.id)
+                let fallback = PreExamEngine.buildBalancedFallbackDeck(from: candidatePool, limit: 25).map(\.id)
                 UserDefaults.standard.set(fallback, forKey: "pre_exam_ai_cards_\(moduleId)")
                 self.aiCuratedCardsVersion += 1
                 return
@@ -469,9 +445,12 @@ extension AIHelper {
             You are a STEM exam coach for module \(moduleCode). Select the 25 BEST flashcards for a 40-minute pre-exam memory priming session from the candidates below.
             
             UNIFORM SEMESTER COVERAGE REQUIREMENT:
-            The candidates below span early, middle, and recent/late lectures of the module.
-            Select 25 cards that provide BALANCED, EVEN COVERAGE across the ENTIRE course.
-            DO NOT cluster your selections in early lectures — ensure recent and later lecture topics are strongly represented in Phase 1!
+            Each candidate includes `"semesterBucket"` from 1 (earliest lectures) to 5 (latest lectures).
+            Select 25 cards that provide BALANCED, EVEN COVERAGE across ALL buckets 1 through 5.
+            DO NOT cluster selections in early buckets — ensure middle and late buckets (3, 4, 5) are equally well represented!
+            
+            CONFIDENCE-PRESERVING DIFFICULTY MIX:
+            Aim for ~60% core high-yield formulas/definitions (even if easeFactor is higher) and ~40% fragile/boundary-condition traps (lower easeFactor) so the student enters the exam sharp and confident without panicking.
             
             Categorize and pick cards representing:
             1. Core Definitions and Theorems
@@ -488,10 +467,10 @@ extension AIHelper {
             \(jsonString)
             
             OUTPUT REQUIREMENT:
-            Return ONLY a raw JSON array of up to 25 integer card IDs, e.g. [12, 45, 3, 19, 88]. Do NOT include any markdown formatting, code block markers, or commentary text.
+            Return ONLY a raw JSON array of up to 25 unique integer card IDs from the candidates above, e.g. [12, 45, 3, 19, 88]. Do NOT include any markdown formatting, code block markers, or commentary text.
             """
             
-            var selectedIds: [Int] = []
+            var rawSelectedIds: [Int] = []
             if let response = await callOllama(prompt: prompt, model: model, forceLocal: provider == "local", overrideProvider: provider) {
                 self.logToFile("[AI Helper LOG] Response received (length \(response.count)): '\(response.prefix(150))...'")
                 
@@ -502,7 +481,7 @@ extension AIHelper {
                     if let data = jsonSubstring.data(using: .utf8),
                        let ids = try? JSONSerialization.jsonObject(with: data, options: []) as? [Int],
                        !ids.isEmpty {
-                        selectedIds = ids
+                        rawSelectedIds = ids
                         self.logToFile("[AI Helper LOG] Successfully parsed \(ids.count) AI-selected card IDs: \(ids)")
                     } else {
                         self.logToFile("[AI Helper LOG] Substring JSON array extraction failed for string: '\(jsonSubstring.prefix(100))'")
@@ -514,15 +493,90 @@ extension AIHelper {
                 self.logToFile("[AI Helper LOG] callOllama returned nil during pre-exam curation.")
             }
             
-            if selectedIds.isEmpty {
-                self.logToFile("[AI Helper LOG] AI curation returned 0 valid IDs — executing randomized candidate fallback deck.")
-                selectedIds = Array(candidates.shuffled().prefix(min(25, candidates.count))).map(\.id)
+            let selectedIds = PreExamEngine.sanitizeCuratedCardIds(rawSelectedIds, validPool: candidatePool, limit: 25)
+            if rawSelectedIds.isEmpty {
+                self.logToFile("[AI Helper LOG] AI curation returned 0 valid IDs — used balanced semester fallback deck (\(selectedIds.count) IDs).")
             }
             
             UserDefaults.standard.set(selectedIds, forKey: "pre_exam_ai_cards_\(moduleId)")
             UserDefaults.standard.synchronize()
             self.aiCuratedCardsVersion += 1
-            self.logToFile("[AI Helper LOG] Pre-exam card curation completed for module \(moduleCode). Saved \(selectedIds.count) card IDs to persistent UserDefaults.")
+            self.logToFile("[AI Helper LOG] Pre-exam card curation completed for module \(moduleCode). Saved \(selectedIds.count) sanitized card IDs to persistent UserDefaults.")
+        }
+    }
+    
+    func draftPreExamCheatSheet(
+        moduleId: Int,
+        moduleCode: String,
+        moduleName: String,
+        curatedCards: [Flashcard],
+        pinnedProblems: [Problem]
+    ) async -> String? {
+        await withUserPriority {
+            let provider = isLocalOnlyMode ? "local" : (UserDefaults.standard.string(forKey: "ai_provider") ?? "local")
+            startAITask(description: "Drafting Phase 3 Cheat Sheet for \(moduleCode)...", forceLocal: provider == "local", provider: provider)
+            defer {
+                finishAITask(force: true)
+            }
+            self.logToFile("[AI Helper LOG] draftPreExamCheatSheet started for module ID \(moduleId) (\(moduleCode)).")
+            
+            let cardsBlock: String = curatedCards.prefix(25).enumerated().map { idx, card in
+                let f = card.front.trimmingCharacters(in: .whitespacesAndNewlines)
+                let b = card.back.trimmingCharacters(in: .whitespacesAndNewlines)
+                return "\(idx + 1). Q: \(f)\n   A: \(b)"
+            }.joined(separator: "\n")
+            
+            let pinnedBlock: String = pinnedProblems.prefix(8).enumerated().map { idx, prob in
+                let (s1, s2, _) = PreExamEngine.extractStep1And2(from: prob)
+                let stmt = PreExamEngine.safeLaTeXSnippet(prob.content, maxChars: 180)
+                return "\(idx + 1). Problem: \(stmt)\n   Step 1: \(s1)\n   Step 2: \(s2)"
+            }.joined(separator: "\n")
+            
+            let model = await getOllamaModel(forProvider: provider, forceLocal: provider == "local")
+            
+            let prompt = """
+            You are a physics and mathematics exam coach preparing a concise 1-page pre-exam cheat sheet for module \(moduleCode): \(moduleName).
+            
+            Synthesize ONLY from the source material below into a tight, scannable Markdown + LaTeX reference sheet that can be memorized and dumped onto scrap paper during the first 60 seconds of the exam.
+            
+            FORMATTING RULES:
+            - Use Markdown headings (`### ...`) and bullet points.
+            - Use `$ ... $` for inline LaTeX and `$$ ... $$` for key display equations.
+            - Do NOT use any emojis anywhere.
+            - Keep each bullet short, crisp, and high-yield (omit long derivations and fluff).
+            - Use exactly these 4 sections (omit "### Key Problem Setups" only if no pinned problems are provided):
+              ### Core Formulas & Definitions
+              ### Validity Conditions & Limiting Cases
+              ### Sign Conventions & Common Traps
+              ### Key Problem Setups
+            
+            CURATED FLASHCARDS (\(min(curatedCards.count, 25))):
+            \(cardsBlock.isEmpty ? "(None provided)" : cardsBlock)
+            
+            PINNED TRICKY PROBLEM SETUPS (\(min(pinnedProblems.count, 8))):
+            \(pinnedBlock.isEmpty ? "(None pinned)" : pinnedBlock)
+            
+            Return ONLY the formatted Markdown/LaTeX cheat sheet text with no outer code-fence wrapper or commentary.
+            """
+            
+            guard let response = await callOllama(prompt: prompt, model: model, forceLocal: provider == "local", overrideProvider: provider) else {
+                self.logToFile("[AI Helper LOG] draftPreExamCheatSheet returned nil for module \(moduleCode).")
+                return nil
+            }
+            
+            var cleaned = response.replacingOccurrences(of: #"(?s)<think>.*?</think>"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleaned.hasPrefix("```") {
+                if let firstNewline = cleaned.firstIndex(of: "\n") {
+                    cleaned = String(cleaned[cleaned.index(after: firstNewline)...])
+                }
+                if cleaned.hasSuffix("```") {
+                    cleaned = String(cleaned.dropLast(3))
+                }
+                cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            self.logToFile("[AI Helper LOG] draftPreExamCheatSheet generated \(cleaned.count) chars for \(moduleCode).")
+            return cleaned.isEmpty ? nil : cleaned
         }
     }
 }

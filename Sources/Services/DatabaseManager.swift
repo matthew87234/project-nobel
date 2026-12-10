@@ -3,6 +3,10 @@ import SQLite3
 
 internal let SQLITE_TRANSIENT = unsafeBitCast(OpaquePointer(bitPattern: -1), to: sqlite3_destructor_type.self)
 
+extension Notification.Name {
+    static let modulesDidChange = Notification.Name("ModulesDidChange")
+}
+
 struct Module: Identifiable, Hashable {
     var id: Int
     var code: String
@@ -10,6 +14,27 @@ struct Module: Identifiable, Hashable {
     var semester: Int
     var year: Int
     var testDate: String = ""
+    var examCompleted: Bool = false
+    
+    func isExamDatePassed(relativeTo now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        let trimmed = testDate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let dateTime = DatabaseManager.dateTimeFormatter.date(from: trimmed) {
+            return dateTime <= now
+        }
+        if let dateOnly = DatabaseManager.dateFormatter.date(from: trimmed) {
+            return calendar.startOfDay(for: dateOnly) < calendar.startOfDay(for: now)
+        }
+        return false
+    }
+    
+    func isExamDone(relativeTo now: Date = Date(), calendar: Calendar = .current) -> Bool {
+        return examCompleted || isExamDatePassed(relativeTo: now, calendar: calendar)
+    }
+    
+    var isExamDone: Bool {
+        isExamDone(relativeTo: Date())
+    }
     
     var testDateFormattedDateOnly: String {
         guard !testDate.isEmpty else { return "No Exam Set" }
@@ -210,7 +235,24 @@ struct FeynmanChat: Identifiable, Hashable {
     private(set) var databasePath: String = ""
     
     private init() {
-        setupDatabase()
+        setupDatabase(customPath: nil)
+    }
+    
+    internal init(customDatabasePath: String) {
+        setupDatabase(customPath: customDatabasePath)
+    }
+    
+    deinit {
+        if let handle = db {
+            sqlite3_close(handle)
+        }
+    }
+    
+    internal func closeDatabase() {
+        if let handle = db {
+            sqlite3_close(handle)
+            db = nil
+        }
     }
     
 
@@ -242,41 +284,49 @@ struct FeynmanChat: Identifiable, Hashable {
         if let srcDb = srcDb { sqlite3_close(srcDb) }
     }
     
-    func setupDatabase() {
-        let fileManager = FileManager.default
-        let homeDirectory = fileManager.homeDirectoryForCurrentUser
-        let appSupportDir = homeDirectory.appendingPathComponent(".physics_study_app")
-        
-        try? fileManager.createDirectory(at: appSupportDir, withIntermediateDirectories: true)
-        
-        let isDesktop = DatabaseManager.isDesktopApp
-        let dbFilename = isDesktop ? "physics_study_desktop.db" : "physics_study.db"
-        let dbURL = appSupportDir.appendingPathComponent(dbFilename)
-        self.databasePath = dbURL.path
-        let prodURL = appSupportDir.appendingPathComponent("physics_study.db")
-        
-        if isDesktop && !fileManager.fileExists(atPath: dbURL.path) {
-            Self.cloneDatabaseSafely(from: prodURL, to: dbURL)
-        }
-        
-        if sqlite3_open(dbURL.path, &db) != SQLITE_OK {
-            print("Error opening database")
-            return
-        }
-        
-        // If Desktop DB was corrupted by a stale WAL/SHM mismatch, automatically recover from production DB
-        if isDesktop {
-            var checkStmt: OpaquePointer?
-            let rc = sqlite3_prepare_v2(db, "SELECT count(*) FROM sqlite_master;", -1, &checkStmt, nil)
-            sqlite3_finalize(checkStmt)
-            if rc != SQLITE_OK {
-                print("Detected malformed Desktop database (code \(rc)). Re-cloning cleanly from production DB...")
-                sqlite3_close(db)
-                db = nil
+    func setupDatabase(customPath: String? = nil) {
+        if let customPath = customPath {
+            self.databasePath = customPath
+            if sqlite3_open(customPath, &db) != SQLITE_OK {
+                print("Error opening database")
+                return
+            }
+        } else {
+            let fileManager = FileManager.default
+            let homeDirectory = fileManager.homeDirectoryForCurrentUser
+            let appSupportDir = homeDirectory.appendingPathComponent(".physics_study_app")
+            
+            try? fileManager.createDirectory(at: appSupportDir, withIntermediateDirectories: true)
+            
+            let isDesktop = DatabaseManager.isDesktopApp
+            let dbFilename = isDesktop ? "physics_study_desktop.db" : "physics_study.db"
+            let dbURL = appSupportDir.appendingPathComponent(dbFilename)
+            self.databasePath = dbURL.path
+            let prodURL = appSupportDir.appendingPathComponent("physics_study.db")
+            
+            if isDesktop && !fileManager.fileExists(atPath: dbURL.path) {
                 Self.cloneDatabaseSafely(from: prodURL, to: dbURL)
-                if sqlite3_open(dbURL.path, &db) != SQLITE_OK {
-                    print("Error reopening recovered desktop database")
-                    return
+            }
+            
+            if sqlite3_open(dbURL.path, &db) != SQLITE_OK {
+                print("Error opening database")
+                return
+            }
+            
+            // If Desktop DB was corrupted by a stale WAL/SHM mismatch, automatically recover from production DB
+            if isDesktop {
+                var checkStmt: OpaquePointer?
+                let rc = sqlite3_prepare_v2(db, "SELECT count(*) FROM sqlite_master;", -1, &checkStmt, nil)
+                sqlite3_finalize(checkStmt)
+                if rc != SQLITE_OK {
+                    print("Detected malformed Desktop database (code \(rc)). Re-cloning cleanly from production DB...")
+                    sqlite3_close(db)
+                    db = nil
+                    Self.cloneDatabaseSafely(from: prodURL, to: dbURL)
+                    if sqlite3_open(dbURL.path, &db) != SQLITE_OK {
+                        print("Error reopening recovered desktop database")
+                        return
+                    }
                 }
             }
         }
@@ -296,6 +346,7 @@ struct FeynmanChat: Identifiable, Hashable {
         """)
         alterTableAddColumn(table: "modules", column: "year", type: "INTEGER DEFAULT 1")
         alterTableAddColumn(table: "modules", column: "test_date", type: "TEXT")
+        alterTableAddColumn(table: "modules", column: "exam_completed", type: "INTEGER DEFAULT 0")
         
         execute(sql: """
             CREATE TABLE IF NOT EXISTS topics (
@@ -338,6 +389,11 @@ struct FeynmanChat: Identifiable, Hashable {
         """)
         alterTableAddColumn(table: "flashcards", column: "created_date", type: "TEXT")
         alterTableAddColumn(table: "flashcards", column: "is_flagged", type: "INTEGER DEFAULT 0")
+        let todayBackfill = Self.dateFormatter.string(from: Date())
+        execute(
+            sql: "UPDATE flashcards SET created_date = ? WHERE created_date IS NULL OR TRIM(created_date) = ''",
+            params: [todayBackfill]
+        )
         
         execute(sql: """
             CREATE TABLE IF NOT EXISTS problems (
@@ -620,10 +676,10 @@ struct FeynmanChat: Identifiable, Hashable {
         let sql: String
         let params: [Any]
         if let year = year {
-            sql = "SELECT id, code, name, semester, year, test_date FROM modules WHERE year = ? ORDER BY code ASC"
+            sql = "SELECT id, code, name, semester, year, test_date, exam_completed FROM modules WHERE year = ? ORDER BY code ASC"
             params = [year]
         } else {
-            sql = "SELECT id, code, name, semester, year, test_date FROM modules ORDER BY year ASC, code ASC"
+            sql = "SELECT id, code, name, semester, year, test_date, exam_completed FROM modules ORDER BY year ASC, code ASC"
             params = []
         }
         
@@ -635,23 +691,33 @@ struct FeynmanChat: Identifiable, Hashable {
                 name: row["name"] as? String ?? "",
                 semester: row["semester"] as? Int ?? 1,
                 year: row["year"] as? Int ?? 1,
-                testDate: row["test_date"] as? String ?? ""
+                testDate: row["test_date"] as? String ?? "",
+                examCompleted: (row["exam_completed"] as? Int ?? 0) == 1
             )
         }
     }
     
-    func addModule(code: String, name: String, semester: Int, year: Int, testDate: String = "") -> Bool {
+    func addModule(code: String, name: String, semester: Int, year: Int, testDate: String = "", examCompleted: Bool = false) -> Bool {
         return execute(
-            sql: "INSERT INTO modules (code, name, semester, year, test_date) VALUES (?, ?, ?, ?, ?)",
-            params: [code, name, semester, year, testDate]
+            sql: "INSERT INTO modules (code, name, semester, year, test_date, exam_completed) VALUES (?, ?, ?, ?, ?, ?)",
+            params: [code, name, semester, year, testDate, examCompleted ? 1 : 0]
         )
     }
     
-    func updateModule(id: Int, code: String, name: String, semester: Int, year: Int, testDate: String = "") -> Bool {
+    func updateModule(id: Int, code: String, name: String, semester: Int, year: Int, testDate: String = "", examCompleted: Bool = false) -> Bool {
         return execute(
-            sql: "UPDATE modules SET code = ?, name = ?, semester = ?, year = ?, test_date = ? WHERE id = ?",
-            params: [code, name, semester, year, testDate, id]
+            sql: "UPDATE modules SET code = ?, name = ?, semester = ?, year = ?, test_date = ?, exam_completed = ? WHERE id = ?",
+            params: [code, name, semester, year, testDate, examCompleted ? 1 : 0, id]
         )
+    }
+    
+    func setModuleExamCompleted(id: Int, completed: Bool) -> Bool {
+        return execute(sql: "UPDATE modules SET exam_completed = ? WHERE id = ?", params: [completed ? 1 : 0, id])
+    }
+    
+    func completedExamModuleIds(forYear year: Int? = nil, relativeTo now: Date = Date()) -> Set<Int> {
+        let mods = getModules(forYear: year)
+        return Set(mods.filter { $0.isExamDone(relativeTo: now) }.map(\.id))
     }
     
     func deleteModule(id: Int) -> Bool {
@@ -872,7 +938,7 @@ struct FeynmanChat: Identifiable, Hashable {
     
     // MARK: - Flashcards queries
     
-    func getFlashcards(forYear: Int? = nil, forModuleId moduleId: Int? = nil) -> [Flashcard] {
+    func getFlashcards(forYear: Int? = nil, forModuleId moduleId: Int? = nil, excludeCompletedExams: Bool = false) -> [Flashcard] {
         let sql: String
         let params: [Any]
         if let moduleId = moduleId {
@@ -891,7 +957,7 @@ struct FeynmanChat: Identifiable, Hashable {
             params = []
         }
         let rows = query(sql: sql, params: params)
-        return rows.map { row in
+        let cards = rows.map { row in
             Flashcard(
                 id: row["id"] as? Int ?? 0,
                 moduleId: row["module_id"] as? Int ?? 0,
@@ -905,9 +971,13 @@ struct FeynmanChat: Identifiable, Hashable {
                 isFlagged: (row["is_flagged"] as? Int ?? 0) == 1
             )
         }
+        guard excludeCompletedExams else { return cards }
+        let excludedIds = completedExamModuleIds(forYear: moduleId == nil ? forYear : nil)
+        guard !excludedIds.isEmpty else { return cards }
+        return cards.filter { !excludedIds.contains($0.moduleId) }
     }
     
-    func getDueFlashcards(forYear: Int? = nil, forModuleId moduleId: Int? = nil, today: String) -> [Flashcard] {
+    func getDueFlashcards(forYear: Int? = nil, forModuleId moduleId: Int? = nil, today: String, excludeCompletedExams: Bool = false) -> [Flashcard] {
         let sql: String
         let params: [Any]
         if let moduleId = moduleId {
@@ -926,7 +996,7 @@ struct FeynmanChat: Identifiable, Hashable {
             params = [today]
         }
         let rows = query(sql: sql, params: params)
-        return rows.map { row in
+        let cards = rows.map { row in
             Flashcard(
                 id: row["id"] as? Int ?? 0,
                 moduleId: row["module_id"] as? Int ?? 0,
@@ -940,6 +1010,10 @@ struct FeynmanChat: Identifiable, Hashable {
                 isFlagged: (row["is_flagged"] as? Int ?? 0) == 1
             )
         }
+        guard excludeCompletedExams else { return cards }
+        let excludedIds = completedExamModuleIds(forYear: moduleId == nil ? forYear : nil)
+        guard !excludedIds.isEmpty else { return cards }
+        return cards.filter { !excludedIds.contains($0.moduleId) }
     }
     
     func getFlaggedFlashcards(forYear: Int? = nil, forModuleId moduleId: Int? = nil) -> [Flashcard] {
@@ -1004,18 +1078,32 @@ struct FeynmanChat: Identifiable, Hashable {
         )
     }
     
+    func updateFlashcard(id: Int, moduleId: Int, front: String, back: String) -> Bool {
+        return execute(
+            sql: "UPDATE flashcards SET module_id = ?, front = ?, back = ? WHERE id = ?",
+            params: [moduleId, front, back, id]
+        )
+    }
+    
+    func updateFlashcardModule(id: Int, moduleId: Int) -> Bool {
+        return execute(
+            sql: "UPDATE flashcards SET module_id = ? WHERE id = ?",
+            params: [moduleId, id]
+        )
+    }
+    
     func deleteFlashcard(id: Int) -> Bool {
         return execute(sql: "DELETE FROM flashcards WHERE id = ?", params: [id])
     }
     
     // MARK: - Problems queries
     
-    func getProblems(forYear: Int? = nil, forModuleId moduleId: Int? = nil) -> [Problem] {
+    func getProblems(forYear: Int? = nil, forModuleId moduleId: Int? = nil, excludeCompletedExams: Bool = false) -> [Problem] {
         let sql: String
         let params: [Any]
         if let moduleId = moduleId {
             sql = """
-                SELECT p.id, p.topic_id, p.content, p.solution_hint, p.created_date, p.solved_count, p.solution, p.steps, p.is_flagged, p.last_reviewed_date, p.next_review_date, p.last_failed_step, p.severity_level, p.interval, p.ease_factor, p.repetitions
+                SELECT p.id, p.topic_id, p.content, p.solution_hint, p.created_date, p.solved_count, p.solution, p.steps, p.is_flagged, p.last_reviewed_date, p.next_review_date, p.last_failed_step, p.severity_level, p.interval, p.ease_factor, p.repetitions, t.module_id AS module_id
                 FROM problems p
                 JOIN topics t ON p.topic_id = t.id
                 WHERE t.module_id = ?
@@ -1023,7 +1111,7 @@ struct FeynmanChat: Identifiable, Hashable {
             params = [moduleId]
         } else if let year = forYear {
             sql = """
-                SELECT p.id, p.topic_id, p.content, p.solution_hint, p.created_date, p.solved_count, p.solution, p.steps, p.is_flagged, p.last_reviewed_date, p.next_review_date, p.last_failed_step, p.severity_level, p.interval, p.ease_factor, p.repetitions
+                SELECT p.id, p.topic_id, p.content, p.solution_hint, p.created_date, p.solved_count, p.solution, p.steps, p.is_flagged, p.last_reviewed_date, p.next_review_date, p.last_failed_step, p.severity_level, p.interval, p.ease_factor, p.repetitions, t.module_id AS module_id
                 FROM problems p
                 JOIN topics t ON p.topic_id = t.id
                 JOIN modules m ON t.module_id = m.id
@@ -1031,10 +1119,20 @@ struct FeynmanChat: Identifiable, Hashable {
             """
             params = [year]
         } else {
-            sql = "SELECT id, topic_id, content, solution_hint, created_date, solved_count, solution, steps, is_flagged, last_reviewed_date, next_review_date, last_failed_step, severity_level, interval, ease_factor, repetitions FROM problems"
+            sql = """
+                SELECT p.id, p.topic_id, p.content, p.solution_hint, p.created_date, p.solved_count, p.solution, p.steps, p.is_flagged, p.last_reviewed_date, p.next_review_date, p.last_failed_step, p.severity_level, p.interval, p.ease_factor, p.repetitions, t.module_id AS module_id
+                FROM problems p
+                JOIN topics t ON p.topic_id = t.id
+            """
             params = []
         }
-        let rows = query(sql: sql, params: params)
+        var rows = query(sql: sql, params: params)
+        if excludeCompletedExams {
+            let excludedIds = completedExamModuleIds(forYear: moduleId == nil ? forYear : nil)
+            if !excludedIds.isEmpty {
+                rows = rows.filter { !excludedIds.contains($0["module_id"] as? Int ?? -1) }
+            }
+        }
         return rows.map { row in
             Problem(
                 id: row["id"] as? Int ?? 0,
@@ -1057,12 +1155,12 @@ struct FeynmanChat: Identifiable, Hashable {
         }
     }
     
-    func getDueProblems(forYear: Int? = nil, forModuleId moduleId: Int? = nil, today: String) -> [Problem] {
+    func getDueProblems(forYear: Int? = nil, forModuleId moduleId: Int? = nil, today: String, excludeCompletedExams: Bool = false) -> [Problem] {
         let sql: String
         let params: [Any]
         if let moduleId = moduleId {
             sql = """
-                SELECT p.id, p.topic_id, p.content, p.solution_hint, p.created_date, p.solved_count, p.solution, p.steps, p.is_flagged, p.last_reviewed_date, p.next_review_date, p.last_failed_step, p.severity_level, p.interval, p.ease_factor, p.repetitions
+                SELECT p.id, p.topic_id, p.content, p.solution_hint, p.created_date, p.solved_count, p.solution, p.steps, p.is_flagged, p.last_reviewed_date, p.next_review_date, p.last_failed_step, p.severity_level, p.interval, p.ease_factor, p.repetitions, t.module_id AS module_id
                 FROM problems p
                 JOIN topics t ON p.topic_id = t.id
                 WHERE t.module_id = ? AND (p.is_flagged = 0 OR p.is_flagged IS NULL) AND (p.next_review_date <= ? OR p.next_review_date IS NULL OR p.next_review_date = '')
@@ -1070,7 +1168,7 @@ struct FeynmanChat: Identifiable, Hashable {
             params = [moduleId, today]
         } else if let year = forYear {
             sql = """
-                SELECT p.id, p.topic_id, p.content, p.solution_hint, p.created_date, p.solved_count, p.solution, p.steps, p.is_flagged, p.last_reviewed_date, p.next_review_date, p.last_failed_step, p.severity_level, p.interval, p.ease_factor, p.repetitions
+                SELECT p.id, p.topic_id, p.content, p.solution_hint, p.created_date, p.solved_count, p.solution, p.steps, p.is_flagged, p.last_reviewed_date, p.next_review_date, p.last_failed_step, p.severity_level, p.interval, p.ease_factor, p.repetitions, t.module_id AS module_id
                 FROM problems p
                 JOIN topics t ON p.topic_id = t.id
                 JOIN modules m ON t.module_id = m.id
@@ -1078,10 +1176,21 @@ struct FeynmanChat: Identifiable, Hashable {
             """
             params = [year, today]
         } else {
-            sql = "SELECT id, topic_id, content, solution_hint, created_date, solved_count, solution, steps, is_flagged, last_reviewed_date, next_review_date, last_failed_step, severity_level, interval, ease_factor, repetitions FROM problems WHERE (is_flagged = 0 OR is_flagged IS NULL) AND (next_review_date <= ? OR next_review_date IS NULL OR next_review_date = '')"
+            sql = """
+                SELECT p.id, p.topic_id, p.content, p.solution_hint, p.created_date, p.solved_count, p.solution, p.steps, p.is_flagged, p.last_reviewed_date, p.next_review_date, p.last_failed_step, p.severity_level, p.interval, p.ease_factor, p.repetitions, t.module_id AS module_id
+                FROM problems p
+                JOIN topics t ON p.topic_id = t.id
+                WHERE (p.is_flagged = 0 OR p.is_flagged IS NULL) AND (p.next_review_date <= ? OR p.next_review_date IS NULL OR p.next_review_date = '')
+            """
             params = [today]
         }
-        let rows = query(sql: sql, params: params)
+        var rows = query(sql: sql, params: params)
+        if excludeCompletedExams {
+            let excludedIds = completedExamModuleIds(forYear: moduleId == nil ? forYear : nil)
+            if !excludedIds.isEmpty {
+                rows = rows.filter { !excludedIds.contains($0["module_id"] as? Int ?? -1) }
+            }
+        }
         return rows.map { row in
             Problem(
                 id: row["id"] as? Int ?? 0,
@@ -1710,10 +1819,17 @@ struct FeynmanChat: Identifiable, Hashable {
     
     // MARK: - Flashcard Graph Popups Queries
     
-    func getDueProjection(moduleId: Int?) -> [(dayLabel: String, dateString: String, count: Int)] {
+    func getDueProjection(forYear year: Int? = nil, moduleId: Int?, excludeCompletedExams: Bool = false) -> [(dayLabel: String, dateString: String, count: Int)] {
         let calendar = Calendar.current
         let formatter = Self.dateFormatter
         let lblFormatter = Self.dueDayLabelFormatter
+        
+        let effectiveModId = (moduleId == -1) ? nil : moduleId
+        let cards = getFlashcards(
+            forYear: effectiveModId == nil ? year : nil,
+            forModuleId: effectiveModId,
+            excludeCompletedExams: excludeCompletedExams
+        )
         
         var result: [(dayLabel: String, dateString: String, count: Int)] = []
         let today = Date()
@@ -1724,70 +1840,50 @@ struct FeynmanChat: Identifiable, Hashable {
             let dateStr = formatter.string(from: targetDate)
             let dayLabel = (i == 0) ? "Today" : ((i == 1) ? "Tomorrow" : lblFormatter.string(from: targetDate))
             
-            let sql: String
-            let params: [Any]
-            
+            let count: Int
             if i == 0 {
-                // Today includes overdue cards
-                if let modId = moduleId, modId != -1 {
-                    sql = "SELECT COUNT(*) as cnt FROM flashcards WHERE module_id = ? AND (next_review_date <= ? OR next_review_date IS NULL OR next_review_date = '')"
-                    params = [modId, todayStr]
-                } else {
-                    sql = "SELECT COUNT(*) as cnt FROM flashcards WHERE (next_review_date <= ? OR next_review_date IS NULL OR next_review_date = '')"
-                    params = [todayStr]
-                }
+                count = cards.filter { $0.nextReviewDate.isEmpty || $0.nextReviewDate <= todayStr }.count
             } else {
-                if let modId = moduleId, modId != -1 {
-                    sql = "SELECT COUNT(*) as cnt FROM flashcards WHERE module_id = ? AND next_review_date = ?"
-                    params = [modId, dateStr]
-                } else {
-                    sql = "SELECT COUNT(*) as cnt FROM flashcards WHERE next_review_date = ?"
-                    params = [dateStr]
-                }
+                count = cards.filter { $0.nextReviewDate == dateStr }.count
             }
-            
-            let rows = query(sql: sql, params: params)
-            let count = rows.first?["cnt"] as? Int ?? 0
             result.append((dayLabel, dateStr, count))
         }
         return result
     }
     
-    func getCumulativeCardsCreated(moduleId: Int?) -> [(dateLabel: String, count: Int)] {
-        let sql: String
-        let params: [Any]
-        if let modId = moduleId, modId != -1 {
-            sql = "SELECT created_date, COUNT(*) as cnt FROM flashcards WHERE module_id = ? AND created_date IS NOT NULL AND created_date != '' GROUP BY created_date ORDER BY created_date ASC"
-            params = [modId]
-        } else {
-            sql = "SELECT created_date, COUNT(*) as cnt FROM flashcards WHERE created_date IS NOT NULL AND created_date != '' GROUP BY created_date ORDER BY created_date ASC"
-            params = []
+    func getCumulativeCardsCreated(forYear year: Int? = nil, moduleId: Int?, excludeCompletedExams: Bool = false) -> [(dateLabel: String, count: Int)] {
+        let effectiveModId = (moduleId == -1) ? nil : moduleId
+        let cards = getFlashcards(
+            forYear: effectiveModId == nil ? year : nil,
+            forModuleId: effectiveModId,
+            excludeCompletedExams: excludeCompletedExams
+        )
+        
+        var countsByDate: [String: Int] = [:]
+        for card in cards where !card.createdDate.isEmpty {
+            countsByDate[card.createdDate, default: 0] += 1
         }
         
-        let rows = query(sql: sql, params: params)
         var result: [(dateLabel: String, count: Int)] = []
         var runningTotal = 0
         
         let inFormatter = Self.dateFormatter
         let outFormatter = Self.shortDisplayFormatter
         
-        for row in rows {
-            if let dateStr = row["created_date"] as? String, let cnt = row["cnt"] as? Int {
-                runningTotal += cnt
-                let formattedLabel: String
-                if let d = inFormatter.date(from: dateStr) {
-                    formattedLabel = outFormatter.string(from: d)
-                } else {
-                    formattedLabel = dateStr
-                }
-                result.append((formattedLabel, runningTotal))
+        for dateStr in countsByDate.keys.sorted() {
+            runningTotal += countsByDate[dateStr] ?? 0
+            let formattedLabel: String
+            if let d = inFormatter.date(from: dateStr) {
+                formattedLabel = outFormatter.string(from: d)
+            } else {
+                formattedLabel = dateStr
             }
+            result.append((formattedLabel, runningTotal))
         }
         
         if result.isEmpty {
             let todayLabel = outFormatter.string(from: Date())
-            let total = getFlashcards(forModuleId: moduleId).count
-            result.append((todayLabel, total))
+            result.append((todayLabel, cards.count))
         }
         
         return result

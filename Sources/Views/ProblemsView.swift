@@ -461,6 +461,7 @@ struct ProblemsView: View {
     @State private var editSolution: String = ""
     @State private var editSteps: [String] = []
     @State private var sortOption: ManageSortOption = .date
+    @State private var modulesRefreshToken: Int = 0
     
     @ViewBuilder
     private func problemChartPopupSheet(for popup: ActiveProblemChartPopup) -> some View {
@@ -546,6 +547,18 @@ struct ProblemsView: View {
             }
         }
         .onChange(of: activeModuleId) { oldValue, newValue in
+            if isActive {
+                loadInitialData()
+            }
+        }
+        .onChange(of: activeYear) { _, _ in
+            modulesRefreshToken += 1
+            if isActive {
+                loadInitialData()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .modulesDidChange)) { _ in
+            modulesRefreshToken += 1
             if isActive {
                 loadInitialData()
             }
@@ -808,16 +821,42 @@ struct ProblemsView: View {
             VStack(alignment: .leading, spacing: 24) {
                 RatioTrackerBar(isExamMode: isExamMode)
                 
+                let _ = modulesRefreshToken
                 let targetModId = isExamMode ? activeModuleId : nil
                 let targetYear = isExamMode ? nil : activeYear
-                let modProblems = DatabaseManager.shared.getProblems(forYear: targetYear, forModuleId: targetModId)
+                let modProblems = DatabaseManager.shared.getProblems(forYear: targetYear, forModuleId: targetModId, excludeCompletedExams: true)
+                let todayStr = DatabaseManager.dateFormatter.string(from: Date())
                 let dueList = modProblems.filter { p in
                     guard !p.isFlagged else { return false }
                     if p.nextReviewDate.isEmpty { return true }
-                    let formatter = DateFormatter()
-                    formatter.dateFormat = "yyyy-MM-dd"
-                    let todayStr = formatter.string(from: Date())
                     return p.nextReviewDate <= todayStr
+                }
+                let scopedModules = DatabaseManager.shared.getModules(forYear: isExamMode ? nil : activeYear)
+                let excludedExamModules: [Module] = isExamMode
+                    ? scopedModules.filter { $0.id == activeModuleId && $0.isExamDone }
+                    : scopedModules.filter { $0.isExamDone }
+                
+                if !excludedExamModules.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: isExamMode ? "checkmark.circle.fill" : "checkmark.circle")
+                            .font(.caption)
+                            .foregroundColor(.green)
+                        if isExamMode, let mod = excludedExamModules.first {
+                            Text("Exam completed for \(mod.code) — excluded from practice")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        } else {
+                            let codes = excludedExamModules.map(\.code).joined(separator: ", ")
+                            Text("Excluding \(excludedExamModules.count) completed exam\(excludedExamModules.count == 1 ? "" : "s"): \(codes)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Color.secondary.opacity(0.08))
+                    .cornerRadius(8)
                 }
                 let flaggedList = modProblems.filter { $0.isFlagged }
                 let masteredCount = modProblems.filter { $0.severityLevel >= 3 }.count
@@ -1013,9 +1052,9 @@ struct ProblemsView: View {
         
         let pool: [Problem]
         if studyAhead {
-            pool = DatabaseManager.shared.getProblems(forYear: targetYear, forModuleId: targetModId)
+            pool = DatabaseManager.shared.getProblems(forYear: targetYear, forModuleId: targetModId, excludeCompletedExams: true)
         } else {
-            let dueList = DatabaseManager.shared.getDueProblems(forYear: targetYear, forModuleId: targetModId, today: today)
+            let dueList = DatabaseManager.shared.getDueProblems(forYear: targetYear, forModuleId: targetModId, today: today, excludeCompletedExams: true)
             pool = dueList
         }
         
@@ -1307,11 +1346,11 @@ struct ProblemsView: View {
         let today = formatDate(Date())
         let targetModId = isExamMode ? activeModuleId : nil
         let targetYear = isExamMode ? nil : activeYear
-        let dueProbs = DatabaseManager.shared.getDueProblems(forYear: targetYear, forModuleId: targetModId, today: today)
+        let dueProbs = DatabaseManager.shared.getDueProblems(forYear: targetYear, forModuleId: targetModId, today: today, excludeCompletedExams: true)
         if let randomDue = dueProbs.randomElement() {
             self.currentProblem = randomDue
         } else {
-            let allProbs = DatabaseManager.shared.getProblems(forYear: targetYear, forModuleId: targetModId)
+            let allProbs = DatabaseManager.shared.getProblems(forYear: targetYear, forModuleId: targetModId, excludeCompletedExams: true)
             self.currentProblem = allProbs.randomElement()
         }
         self.showHint = false
@@ -3162,7 +3201,7 @@ struct ProblemDueProjectionChartView: View {
     }
     
     private func loadProjections() {
-        let modProbs = DatabaseManager.shared.getProblems(forYear: year, forModuleId: moduleId).filter { !$0.isFlagged }
+        let modProbs = DatabaseManager.shared.getProblems(forYear: year, forModuleId: moduleId, excludeCompletedExams: true).filter { !$0.isFlagged }
         let calendar = Calendar.current
         let today = Date()
         let formatter = DateFormatter()
@@ -3232,7 +3271,7 @@ struct ProblemSeverityChartView: View {
     }
     
     private func loadBins() {
-        let modProbs = DatabaseManager.shared.getProblems(forYear: year, forModuleId: moduleId)
+        let modProbs = DatabaseManager.shared.getProblems(forYear: year, forModuleId: moduleId, excludeCompletedExams: true)
         let lvl1 = modProbs.filter { $0.lastFailedStep == 1 }.count
         let lvl2 = modProbs.filter { $0.lastFailedStep == 2 }.count
         let lvl3 = modProbs.filter { $0.lastFailedStep >= 3 }.count
@@ -3290,12 +3329,13 @@ struct ProblemTopicChartView: View {
     }
     
     private func loadTopics() {
-        let modProbs = DatabaseManager.shared.getProblems(forYear: year, forModuleId: moduleId)
+        let modProbs = DatabaseManager.shared.getProblems(forYear: year, forModuleId: moduleId, excludeCompletedExams: true)
         let topics: [Topic]
         if let modId = moduleId {
-            topics = DatabaseManager.shared.getTopics(forModuleId: modId)
+            let modDone = DatabaseManager.shared.getModules().first(where: { $0.id == modId })?.isExamDone ?? false
+            topics = modDone ? [] : DatabaseManager.shared.getTopics(forModuleId: modId)
         } else {
-            let modules = DatabaseManager.shared.getModules(forYear: year)
+            let modules = DatabaseManager.shared.getModules(forYear: year).filter { !$0.isExamDone }
             topics = modules.flatMap { DatabaseManager.shared.getTopics(forModuleId: $0.id) }
         }
         
@@ -3350,7 +3390,7 @@ struct ProblemFlaggedChartView: View {
     }
     
     private func loadFlagged() {
-        let modProbs = DatabaseManager.shared.getProblems(forYear: year, forModuleId: moduleId)
+        let modProbs = DatabaseManager.shared.getProblems(forYear: year, forModuleId: moduleId, excludeCompletedExams: true)
         let flagged = modProbs.filter { $0.isFlagged }.count
         let clean = modProbs.filter { !$0.isFlagged }.count
         

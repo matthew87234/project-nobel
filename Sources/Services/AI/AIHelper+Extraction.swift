@@ -410,99 +410,7 @@ extension AIHelper {
             let startMatch = Date()
             if !extractedAnswers.isEmpty && !extractedQuestions.isEmpty {
                 var solvedCount = 0
-                // Match by sequential monotonic partitioning heuristic (preserving order and subpart hierarchy)
-                var assignedAnswers: [Int: [ExtractedAnswer]] = [:]
-                var currentProblemNum = 1
-                var seenSubparts: [String] = []
-
-                let p1Pattern = #"^\s*(?:Problem|Question|Exercise|Task|Part)?\s*(?:\(?1\)?|\(?a\)?|1a)(?:\b|[:.\)\-]|$)"#
-                let lateSubpartPattern = #"(?:\(?[cd]\)?|\b[34]\b|Problem\s+d)"#
-
-                func expectedMaxSubpart(for questionContent: String) -> String? {
-                    let subs = self.extractQuestionSubparts(questionContent)
-                    if let last = subs.last?.subpart {
-                        return last.trimmingCharacters(in: CharacterSet(charactersIn: "() \t")).lowercased()
-                    }
-                    return nil
-                }
-
-                func extractSubpartFromLabel(_ label: String) -> String? {
-                    let p = #"(?:^|\s|\(|\d+)([a-j])(?:\)|\.|\s|$)"#
-                    guard let reg = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) else { return nil }
-                    let ns = label as NSString
-                    if let m = reg.firstMatch(in: label, options: [], range: NSRange(location: 0, length: ns.length)), m.numberOfRanges > 1 {
-                        return ns.substring(with: m.range(at: 1)).lowercased()
-                    }
-                    return nil
-                }
-
-                let maxSubparts = extractedQuestions.map { expectedMaxSubpart(for: $0.content) }
-
-                for (ansIdx, ans) in extractedAnswers.enumerated() {
-                    var rawNum = self.extractProblemNumberFromLabel(ans.label)
-                    
-                    // Don't let a generic "Problem 1" header pull us back if we have already progressed past Problem 1
-                    if rawNum == 1 && currentProblemNum > 1 {
-                        rawNum = nil
-                    }
-                    
-                    // Guard against handwritten '(c)' misread as 'Problem 3' right before the actual 'Problem 3 (a)'
-                    if let num = rawNum, num == currentProblemNum + 1, extractSubpartFromLabel(ans.label) == nil, ansIdx + 1 < extractedAnswers.count {
-                        let nextAns = extractedAnswers[ansIdx + 1]
-                        if self.extractProblemNumberFromLabel(nextAns.label) == num && extractSubpartFromLabel(nextAns.label) == "a" {
-                            rawNum = nil
-                        }
-                    }
-
-                    if let num = rawNum, num > currentProblemNum && num <= extractedQuestions.count {
-                        currentProblemNum = num
-                        seenSubparts = [ans.label]
-                    } else {
-                        let maxExpected = (currentProblemNum <= maxSubparts.count) ? maxSubparts[currentProblemNum - 1] : nil
-                        var hasSeenMax = false
-                        if let maxExp = maxExpected {
-                            for s in seenSubparts {
-                                if let sp = extractSubpartFromLabel(s), sp >= maxExp {
-                                    hasSeenMax = true
-                                    break
-                                }
-                            }
-                        }
-
-                        if hasSeenMax && (rawNum == nil || rawNum != currentProblemNum) && (currentProblemNum + 1) <= extractedQuestions.count {
-                            // Before advancing on an unnumbered continuation block after maxExpected, check if it still belongs to the final subpart of currentProblemNum
-                            var staysWithCurrent = false
-                            if rawNum == nil && extractSubpartFromLabel(ans.label) == nil {
-                                let curOverlap = self.answerOverlapScore(ans, withQuestion: extractedQuestions[currentProblemNum - 1].content)
-                                let nextOverlap = self.answerOverlapScore(ans, withQuestion: extractedQuestions[currentProblemNum].content)
-                                if curOverlap > nextOverlap && curOverlap >= 2 {
-                                    staysWithCurrent = true
-                                }
-                            }
-                            if staysWithCurrent {
-                                seenSubparts.append(ans.label)
-                            } else {
-                                currentProblemNum += 1
-                                seenSubparts = [ans.label]
-                            }
-                        } else {
-                            let isPart1 = ans.label.range(of: p1Pattern, options: [.regularExpression, .caseInsensitive]) != nil
-                            let hasLateSubpart = seenSubparts.contains { prev in
-                                prev.range(of: lateSubpartPattern, options: [.regularExpression, .caseInsensitive]) != nil
-                            }
-                            
-                            if isPart1 && hasLateSubpart && (currentProblemNum + 1) <= extractedQuestions.count {
-                                currentProblemNum += 1
-                                seenSubparts = [ans.label]
-                            } else {
-                                seenSubparts.append(ans.label)
-                            }
-                        }
-                    }
-                    
-                    let targetQ = min(max(currentProblemNum, 1), extractedQuestions.count)
-                    assignedAnswers[targetQ, default: []].append(ans)
-                }
+                let assignedAnswers = self.matchExtractedAnswersToQuestions(questions: extractedQuestions, rawAnswers: extractedAnswers)
 
                 for i in 0..<extractedQuestions.count {
                     if extractedQuestions[i].solution.isEmpty {
@@ -515,8 +423,9 @@ extension AIHelper {
                                 self.remoteTaskStatus = "Deriving Question \(i + 1) of \(extractedQuestions.count)"
                                 self.pipelineCurrentPhase = "Phase 2/2: Deriving Solutions"
                             }
+                            let hasSubpartHeaders = matchingAnswers.count > 1 && matchingAnswers.contains { self.extractSubpartTokenFromLabel($0.label) != nil }
                             let combinedSolution = matchingAnswers.map { ans in
-                                if matchingAnswers.count > 1 {
+                                if hasSubpartHeaders, self.extractSubpartTokenFromLabel(ans.label) != nil {
                                     return "### \(ans.label)\n\(ans.content)"
                                 } else {
                                     return ans.content
@@ -726,12 +635,13 @@ extension AIHelper {
             ---
             \(text)
             ---
-            Extract each distinct solution or answer found on this page.
+            Extract each distinct worked solution or answer visibly written in the text.
             
             Rules:
-            1. Keep the complete mathematical derivation, working steps, and final equations intact.
-            2. Wrap all math formulas, variables, and math symbols in standard single dollar signs ($...$) for inline math, and double dollar signs ($$...$$) on separate lines for block equations.
-            3. Label each answer clearly with its question number/letter if visible (e.g. 'Problem 1', 'Question 1 (i)', 'Problem 2').
+            1. STRICT TRANSCRIPTION ONLY: Transcribe ONLY worked solutions, derivations, or answers visibly written in the text. NEVER solve unsolved questions on your own. If the text contains ONLY unsolved problem/question statements with no worked solutions written, output ONLY: NO_ANSWERS_ON_PAGE
+            2. Keep the complete mathematical derivation, working steps, and final equations intact.
+            3. Wrap all math formulas, variables, and math symbols in standard single dollar signs ($...$) for inline math, and double dollar signs ($$...$$) on separate lines for block equations.
+            4. Whenever a new numbered problem solution begins (e.g. '2.', '4.', '8.', 'Problem 4'), start a separate [ANSWER] block labeled clearly with its number (e.g. 'Problem 4', 'Problem 8 (a)'). Reserve 'Problem Continuation' strictly for unnumbered calculations/graphs continuing a prior solution before the next numbered problem starts.
             
             Format strictly as follows:
             [ANSWER]
@@ -739,7 +649,7 @@ extension AIHelper {
             Content: <full solution text, derivations, and final equations with math in dollar signs>
             [ANSWER]
             
-            Output ONLY the [ANSWER] blocks with no introductory text or conversational filler.
+            Output ONLY the [ANSWER] blocks (or NO_ANSWERS_ON_PAGE) with no introductory text or conversational filler.
             """
             return await callOllama(prompt: prompt, model: model, timeout: 120.0, overrideProvider: provider)
         }
@@ -750,20 +660,22 @@ extension AIHelper {
             let provider = taskProvider(for: "route_vision", isVision: true, defaultProvider: "local")
             guard let visionModel = await getOllamaVisionModel(forceLocal: provider == "local") else { return "MODEL_NOT_FOUND" }
             let prompt = """
-            You are a physics teaching assistant. Analyze this image containing solutions, answers, or an answer key.
-            Extract and list all individual answers or solutions from the image.
-            For each answer/solution:
-            1. Keep the full mathematical derivations, calculations, intermediate steps, and final formulas intact.
-            2. ALWAYS wrap all math formulas, variables, and math symbols in standard single dollar signs (e.g. $x_i$, $\\theta$) for inline math, and double dollar signs (e.g. $$E = mc^2$$) on separate lines for block equations.
-            3. CRITICAL: If the top of the page starts with a continuation of an earlier problem or an unlabelled subpart (e.g. '(c)', 'c)', '(d)', or a formula continuing from a previous page before a new problem header begins), you MUST extract it as its own separate [ANSWER] block. Label it with the subpart or continuation (e.g. 'Part (c)' or 'Problem Continuation'). Never ignore or drop calculations at the top of a page.
+            You are a physics teaching assistant. Analyze this image from a solution manual or answer key.
+            Extract and transcribe ONLY worked answers or solutions that are visibly written on this page.
+            For each worked answer/solution:
+            1. STRICT TRANSCRIPTION ONLY: NEVER solve unsolved questions yourself. If this page contains ONLY unsolved problem/question statements (for example, a problem sheet cover page before a SOLUTIONS section begins) with NO worked derivations or answers written on the page, output ONLY the exact token NO_ANSWERS_ON_PAGE and nothing else.
+            2. Keep the full mathematical derivations, calculations, intermediate steps, and final formulas intact exactly as shown on the page.
+            3. ALWAYS wrap all math formulas, variables, and math symbols in standard single dollar signs (e.g. $x_i$, $\\theta$) for inline math, and double dollar signs (e.g. $$E = mc^2$$) on separate lines for block equations.
+            4. NEVER merge two different numbered solutions into one block: whenever a new numbered problem solution begins anywhere on the page (e.g. '2.', '4.', '8.', 'Problem 4'), start a NEW [ANSWER] block with 'Label: Problem <number>' (e.g. 'Label: Problem 4').
+            5. CRITICAL: If the top of the page starts with an unlabelled continuation or graph from an earlier problem (e.g. '(c)', 'c)', '(d)', or derivations/plots before a new numbered problem starts), extract it as its own separate [ANSWER] block labeled 'Part (c)' or 'Problem Continuation' BEFORE starting the next numbered problem's [ANSWER] block.
             
             Format the output strictly as follows:
             [ANSWER]
-            Label: <e.g. 'Problem 1', 'Question 2 (i)', 'Part (c)', or briefly summarize what the answer is about if no label exists>
-            Content: <the full answer text, steps, or final answer code, with equations wrapped in dollar signs>
+            Label: <e.g. 'Problem 1', 'Problem 4', 'Question 2 (i)', 'Part (c)', or 'Problem Continuation'>
+            Content: <the full worked answer text, steps, or final equations wrapped in dollar signs>
             [ANSWER]
             
-            Do NOT include any introduction, explanations, or conversational filler. Output only the structured list.
+            Do NOT include any introduction, explanations, or conversational filler. Output only the structured list (or NO_ANSWERS_ON_PAGE).
             """
             return await callOllama(prompt: prompt, model: visionModel, images: [base64Image], timeout: 180.0, overrideProvider: provider)
         }
@@ -798,20 +710,75 @@ extension AIHelper {
     }
     
     nonisolated func answerOverlapScore(_ answer: ExtractedAnswer, withQuestion question: String) -> Int {
-        let qTokens = Set(question.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 3 })
-        let aTokens = answer.content.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count >= 3 }
-        var score = 0
-        for token in aTokens {
-            if qTokens.contains(token) {
-                score += 1
+        return questionMatchScore(answer, withQuestion: question)
+    }
+    
+    nonisolated func questionMatchScore(_ answer: ExtractedAnswer, withQuestion question: String) -> Int {
+        let stopwords: Set<String> = [
+            "the", "and", "for", "with", "from", "that", "this", "which", "what", "where", "when",
+            "into", "have", "has", "are", "was", "were", "will", "can", "show", "find", "calculate",
+            "determine", "given", "following", "using", "wave", "function", "wavefunction", "form",
+            "text", "frac", "left", "right", "begin", "end", "cos", "sin", "psi", "vec", "hat",
+            "cdot", "times", "approx", "implies", "rightarrow", "partial", "problem", "question",
+            "continuation", "answer", "solution", "part", "subpart", "each", "both", "some", "there",
+            "then", "than", "also", "only", "same", "does", "not", "one", "two", "three", "all",
+            "graph", "image", "curve", "labeled", "label", "line", "point", "value", "values"
+        ]
+        
+        func normalizeCompactMath(_ input: String) -> String {
+            var s = input.lowercased()
+            s = s.replacingOccurrences(of: #"\s*([<>]=?|=)\s*"#, with: "$1", options: .regularExpression)
+            return s
+        }
+        
+        let qNorm = normalizeCompactMath(question)
+        let ansRaw = answer.label + "\n" + answer.content
+        let aNorm = normalizeCompactMath(ansRaw)
+        
+        let qTokens = Set(
+            qNorm.components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { $0.count >= 3 && !stopwords.contains($0) }
+        )
+        let aTokens = Set(
+            aNorm.components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .filter { $0.count >= 3 && !stopwords.contains($0) }
+        )
+        
+        var score = qTokens.intersection(aTokens).count
+        
+        // Match compact math comparison relations (e.g. t>0, t=0, x<0) and distinctive constants/numbers
+        let compactPatterns = [#"t>0"#, #"t=0"#, #"t<0"#, #"x>0"#, #"x<0"#, #"0\.65c"#, #"10\^\{?-?15\}?"#, #"10\^\{?-?34\}?"#]
+        for pat in compactPatterns {
+            if let reg = try? NSRegularExpression(pattern: pat, options: []) {
+                let qRange = NSRange(location: 0, length: qNorm.utf16.count)
+                let aRange = NSRange(location: 0, length: aNorm.utf16.count)
+                if reg.firstMatch(in: qNorm, options: [], range: qRange) != nil &&
+                   reg.firstMatch(in: aNorm, options: [], range: aRange) != nil {
+                    score += 1
+                }
             }
         }
+        
+        // Match standalone uppercase constant C (e.g. \frac{C}{2+x^2} vs C/2) without matching generic A
+        if (question.contains("\\frac{C}") || question.contains("$C$")) &&
+           (ansRaw.contains("C/2") || ansRaw.contains("\\frac{C}")) {
+            score += 1
+        }
+        
+        // Structural subpart alignment bonus when both question and answer contain explicit subparts
+        if questionHasSubparts(question) && splitSolutionIntoSubparts(answer.content).count >= 2 {
+            score += 3
+        }
+        
         return score
     }
 
     nonisolated func parseExtractedAnswers(_ text: String) -> [ExtractedAnswer] {
         var answers: [ExtractedAnswer] = []
         var strippedText = text.replacingOccurrences(of: #"(?s)<think>.*?</think>"#, with: "", options: .regularExpression)
+        if strippedText.contains("NO_ANSWERS_ON_PAGE") && !strippedText.localizedCaseInsensitiveContains("[ANSWER]") {
+            return []
+        }
         strippedText = strippedText.replacingOccurrences(of: #"(?i)\[/ANSWER\]"#, with: "[ANSWER]", options: .regularExpression)
         let normalizedText = normalizeLaTeXDelimiters(strippedText)
         let blocks = normalizedText.components(separatedBy: "[ANSWER]")
@@ -926,65 +893,74 @@ extension AIHelper {
         let subRegex = #"(?i)(?:^|\s|\(|\b(?:Part|Subpart|Question|Problem)\s*\d*\s*\(?)([a-jA-J]|i{1,4}|iv|v|vi{1,3}|ix|x)(?:\)|\.|\s|$)"#
         let compiledSubRegex = try? NSRegularExpression(pattern: subRegex, options: [])
         
-        // 1. Check if the solution is structured with markdown section headers (### ...)
+        // 1. Check if the solution is structured with markdown section headers (### ...) containing explicit subpart labels
         if normalized.contains("###") {
             let blocks = normalized.components(separatedBy: "\n###")
-            
-            for b in blocks {
-                let trimmedBlock = b.replacingOccurrences(of: #"^\s*###\s*"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmedBlock.isEmpty { continue }
-                
-                let lines = trimmedBlock.components(separatedBy: .newlines)
-                let header = lines[0].trimmingCharacters(in: .whitespacesAndNewlines)
-                let body = lines.dropFirst().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                
-                let isContinuation = header.lowercased().contains("continuation")
+            let hasAnySubpartHeader = blocks.contains { block in
+                let trimmedBlock = block.replacingOccurrences(of: #"^\s*###\s*"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+                let header = trimmedBlock.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !header.isEmpty, !header.lowercased().contains("continuation") else { return false }
                 let nsHeader = header as NSString
-                let match = compiledSubRegex?.firstMatch(in: header, options: [], range: NSRange(location: 0, length: nsHeader.length))
-                
-                if let m = match, !isContinuation, m.numberOfRanges > 1 {
-                    let letter = nsHeader.substring(with: m.range(at: 1)).lowercased()
-                    let subLabel = "(\(letter))"
-                    let blockContent = body.isEmpty ? header : body
-                    
-                    if let existingIdx = results.firstIndex(where: { $0.subpart == subLabel }) {
-                        results[existingIdx].content += "\n\n" + blockContent
-                    } else {
-                        results.append((subpart: subLabel, content: blockContent))
-                    }
-                } else {
-                    // Check if the body or continuation block contains an explicit inline subpart marker (e.g. "d) what if instead...")
-                    let inlinePattern = #"(?m)^[ \t]*(?:\(([a-jA-J]|i{1,4}|iv|v|vi{1,3})\)|([a-jA-J]|i{1,4}|iv|v|vi{1,3})\))[ \t]+"#
-                    if let inlineRegex = try? NSRegularExpression(pattern: inlinePattern, options: []),
-                       let inlineMatch = inlineRegex.firstMatch(in: body, options: [], range: NSRange(location: 0, length: (body as NSString).length)) {
-                        let nsBody = body as NSString
-                        let splitLoc = inlineMatch.range.location
-                        let prePart = nsBody.substring(to: splitLoc).trimmingCharacters(in: .whitespacesAndNewlines)
-                        let postPart = nsBody.substring(from: splitLoc).trimmingCharacters(in: .whitespacesAndNewlines)
-                        
-                        if !prePart.isEmpty {
-                            if !results.isEmpty {
-                                results[results.count - 1].content += "\n\n" + prePart
-                            } else {
-                                results.append((subpart: "(a)", content: prePart))
-                            }
-                        }
-                        
-                        var letter = ""
-                        if inlineMatch.range(at: 1).location != NSNotFound { letter = nsBody.substring(with: inlineMatch.range(at: 1)).lowercased() }
-                        else if inlineMatch.range(at: 2).location != NSNotFound { letter = nsBody.substring(with: inlineMatch.range(at: 2)).lowercased() }
-                        let subLabel = !letter.isEmpty ? "(\(letter))" : "(d)"
-                        results.append((subpart: subLabel, content: postPart))
-                    } else if !results.isEmpty {
-                        results[results.count - 1].content += "\n\n" + trimmedBlock
-                    } else {
-                        results.append((subpart: "(a)", content: trimmedBlock))
-                    }
-                }
+                return compiledSubRegex?.firstMatch(in: header, options: [], range: NSRange(location: 0, length: nsHeader.length)) != nil
             }
             
-            if results.count >= 2 {
-                return results
+            if hasAnySubpartHeader {
+                for b in blocks {
+                    let trimmedBlock = b.replacingOccurrences(of: #"^\s*###\s*"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmedBlock.isEmpty { continue }
+                    
+                    let lines = trimmedBlock.components(separatedBy: .newlines)
+                    let header = lines[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                    let body = lines.dropFirst().joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    
+                    let isContinuation = header.lowercased().contains("continuation")
+                    let nsHeader = header as NSString
+                    let match = compiledSubRegex?.firstMatch(in: header, options: [], range: NSRange(location: 0, length: nsHeader.length))
+                    
+                    if let m = match, !isContinuation, m.numberOfRanges > 1 {
+                        let letter = nsHeader.substring(with: m.range(at: 1)).lowercased()
+                        let subLabel = "(\(letter))"
+                        let blockContent = body.isEmpty ? header : body
+                        
+                        if let existingIdx = results.firstIndex(where: { $0.subpart == subLabel }) {
+                            results[existingIdx].content += "\n\n" + blockContent
+                        } else {
+                            results.append((subpart: subLabel, content: blockContent))
+                        }
+                    } else {
+                        // Check if the body or continuation block contains an explicit inline subpart marker (e.g. "d) what if instead...")
+                        let inlinePattern = #"(?m)^[ \t]*(?:\(([a-jA-J]|i{1,4}|iv|v|vi{1,3})\)|([a-jA-J]|i{1,4}|iv|v|vi{1,3})\))[ \t]+"#
+                        if let inlineRegex = try? NSRegularExpression(pattern: inlinePattern, options: []),
+                           let inlineMatch = inlineRegex.firstMatch(in: body, options: [], range: NSRange(location: 0, length: (body as NSString).length)) {
+                            let nsBody = body as NSString
+                            let splitLoc = inlineMatch.range.location
+                            let prePart = nsBody.substring(to: splitLoc).trimmingCharacters(in: .whitespacesAndNewlines)
+                            let postPart = nsBody.substring(from: splitLoc).trimmingCharacters(in: .whitespacesAndNewlines)
+                            
+                            if !prePart.isEmpty {
+                                if !results.isEmpty {
+                                    results[results.count - 1].content += "\n\n" + prePart
+                                } else {
+                                    results.append((subpart: "(a)", content: prePart))
+                                }
+                            }
+                            
+                            var letter = ""
+                            if inlineMatch.range(at: 1).location != NSNotFound { letter = nsBody.substring(with: inlineMatch.range(at: 1)).lowercased() }
+                            else if inlineMatch.range(at: 2).location != NSNotFound { letter = nsBody.substring(with: inlineMatch.range(at: 2)).lowercased() }
+                            let subLabel = !letter.isEmpty ? "(\(letter))" : "(d)"
+                            results.append((subpart: subLabel, content: postPart))
+                        } else if !results.isEmpty {
+                            results[results.count - 1].content += "\n\n" + trimmedBlock
+                        } else {
+                            results.append((subpart: "(a)", content: trimmedBlock))
+                        }
+                    }
+                }
+                
+                if results.count >= 2 {
+                    return results
+                }
             }
         }
         
@@ -1030,9 +1006,26 @@ extension AIHelper {
                 let solSubparts = self.splitSolutionIntoSubparts(answer, expectedSubparts: qSubparts.map { $0.subpart })
                 self.logToFile("[AI Helper LOG] Question has \(qSubparts.count) subparts: \(qSubparts.map { $0.subpart }.joined(separator: ", ")). Solution yielded \(solSubparts.count) segments.")
                 
+                let sharedSetupPreamble: String = {
+                    let normAns = normalizeLaTeXDelimiters(answer).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let firstSubPat = #"(?m)^[ \t]*(?:###[ \t]*)?(?:(?:Part|Subpart|Question|Problem)[ \t]*\d*[ \t]*)?\((?:[a-jA-J]|i{1,4}|iv|v|vi{1,3})\)"#
+                    if let reg = try? NSRegularExpression(pattern: firstSubPat, options: []),
+                       let m = reg.firstMatch(in: normAns, options: [], range: NSRange(location: 0, length: (normAns as NSString).length)),
+                       m.range.location > 0 {
+                        return (normAns as NSString).substring(to: m.range.location).trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    return ""
+                }()
+                
                 var reassembledSteps = [String]()
                 for qSub in qSubparts {
-                    let matchingSol = solSubparts.first(where: { $0.subpart.lowercased() == qSub.subpart.lowercased() })?.content ?? answer
+                    let matchedSegments = solSubparts
+                        .filter { $0.subpart.lowercased() == qSub.subpart.lowercased() }
+                        .map { $0.content }
+                    let rawMatchingSol = matchedSegments.isEmpty ? answer : matchedSegments.joined(separator: "\n\n")
+                    let matchingSol = (!sharedSetupPreamble.isEmpty && !matchedSegments.isEmpty && !rawMatchingSol.contains(sharedSetupPreamble))
+                        ? "Shared Solution Setup:\n\(sharedSetupPreamble)\n\nPart \(qSub.subpart) Solution:\n\(rawMatchingSol)"
+                        : rawMatchingSol
                     self.logToFile("[AI Helper LOG] Generating steps for subpart \(qSub.subpart) on \(provider)...")
                     
                     let subPrompt = """
@@ -1058,8 +1051,11 @@ extension AIHelper {
                     - Step 2: Governing Formulation (Governing equations, substitutions - Severity Level 2 diagnostic).
                     - Step 3+: Mathematical Derivations & Final Evaluation.
 
+                    Strict Fidelity to Worked Solution:
+                    You MUST follow the exact mathematical method, proof strategy, intermediate equations, physical/dimensional checks, notations, and numerical values in the Worked Solution above. Do NOT substitute an alternative proof method or invent unstated numerical assumptions (such as extra comparison constants) that are not present in the Worked Solution.
+
                     Critical OCR Notation Reconciliation:
-                    The solution was transcribed from handwritten notes and may contain visual OCR misreadings (such as '|4>' or '|u>' instead of '|\\psi>', '\\rho' instead of 'p', 'A' instead of 'x', '\\text{thmco}' instead of '\\hbar m \\omega'). You MUST actively correct all symbols and notations to match the variables defined in the Question statement.
+                    The solution was transcribed from handwritten or PDF notes and may contain minor visual OCR misreadings (such as '|4>' or '|u>' instead of '|\\psi>', '\\rho' instead of 'p', 'A' instead of 'x', '\\text{thmco}' instead of '\\hbar m \\omega'). Correct obvious OCR glyph errors to match the Question's notation WITHOUT changing the Worked Solution's proof method or results.
 
                     Formatting Instructions:
                     - Wrap every step strictly inside [STEP] and [/STEP] tags.
@@ -1110,8 +1106,11 @@ extension AIHelper {
             - Clearly label each step with its subpart (e.g. (a), (b) or (i), (ii)).
             - Tabular Problems: If the problem is a table or data sheet, do NOT make up artificial differential equations. Step 1 should present the conceptual principles, rules, and definitions. Step 2 should present the completed table in standard LaTeX $$ \\begin{array}{...} ... \\end{array} $$ format.
 
+            Strict Fidelity to Worked Solution:
+            You MUST follow the exact mathematical method, proof strategy (e.g. PDE wave-equation substitution, derivative extrema/limit proofs, or dimensional checks), intermediate equations, notations, and numerical values in the Worked Solution above. Do NOT substitute an alternative derivation method or invent unstated assumptions/numbers that are not in the Worked Solution.
+
             Critical OCR Notation Reconciliation:
-            The solution was transcribed from handwritten notes and may contain visual OCR misreadings (such as '|4>' or '|u>' instead of '|\\psi>', '\\rho' instead of 'p', 'A' instead of 'x', '\\text{thmco}' instead of '\\hbar m \\omega'). You MUST actively correct all symbols and notations to match the variables defined in the Question statement.
+            The solution was transcribed from handwritten or PDF notes and may contain minor visual OCR misreadings (such as '|4>' or '|u>' instead of '|\\psi>', '\\rho' instead of 'p', 'A' instead of 'x', '\\text{thmco}' instead of '\\hbar m \\omega'). Correct obvious OCR glyph errors to match the Question's notation WITHOUT changing the Worked Solution's proof method or results.
 
             Formatting Instructions:
             - Wrap every step strictly inside [STEP] and [/STEP] tags.
@@ -1161,8 +1160,11 @@ extension AIHelper {
             - CRITICAL: This question is a unified problem with NO subparts (no part a, b, etc.). Do NOT output any 'Subpart:' line. Do NOT label steps with (a), (b), or (i).
             - Tabular Problems: If the problem is a table or data sheet, do NOT make up artificial differential equations. Step 1 should present the conceptual principles, rules, and definitions. Step 2 should present the completed table in standard LaTeX $$ \\begin{array}{...} ... \\end{array} $$ format.
 
+            Strict Fidelity to Worked Solution:
+            You MUST follow the exact mathematical method, proof strategy (e.g. PDE wave-equation substitution, derivative extrema/limit proofs, or dimensional checks), intermediate equations, notations, and numerical values in the Worked Solution above. Do NOT substitute an alternative derivation method or invent unstated assumptions/numbers that are not in the Worked Solution.
+
             Critical OCR Notation Reconciliation:
-            The solution was transcribed from handwritten notes and may contain visual OCR misreadings (such as '|4>' or '|u>' instead of '|\\psi>', '\\rho' instead of 'p', 'A' instead of 'x', '\\text{thmco}' instead of '\\hbar m \\omega'). You MUST actively correct all symbols and notations to match the variables defined in the Question statement.
+            The solution was transcribed from handwritten or PDF notes and may contain minor visual OCR misreadings (such as '|4>' or '|u>' instead of '|\\psi>', '\\rho' instead of 'p', 'A' instead of 'x', '\\text{thmco}' instead of '\\hbar m \\omega'). Correct obvious OCR glyph errors to match the Question's notation WITHOUT changing the Worked Solution's proof method or results.
 
             Formatting Instructions:
             - Wrap every step strictly inside [STEP] and [/STEP] tags.
@@ -1696,13 +1698,28 @@ extension AIHelper {
         return text
     }
     
-    /// Extracts a genuine problem/question number from label headers like "Problem 1a", "Question 2 (a)", "Problem 7 (i)"
-    /// while ignoring inline math subscripts like "$A_2$".
+    /// Extracts a genuine problem/question number from label headers like "Problem 1a", "Question 2 (a)", "Problem 7 (i)", "8."
+    /// while ignoring inline math subscripts like "$A_2$" and subpart numbers like "Part 1".
     nonisolated public func extractProblemNumberFromLabel(_ label: String) -> Int? {
-        let pattern = #"(?:Problem|Question|Exercise|Task|Q)\s*(\d+)"#
-        if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-            let ns = label as NSString
-            if let match = regex.firstMatch(in: label, options: [], range: NSRange(location: 0, length: ns.length)) {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        
+        let keywordPattern = #"(?:^|\b)(?:Problem|Question|Exercise|Task|Solution|Answer|Sol|Ans|Q)\s*#?\s*(\d+)"#
+        if let regex = try? NSRegularExpression(pattern: keywordPattern, options: [.caseInsensitive]) {
+            let ns = trimmed as NSString
+            if let match = regex.firstMatch(in: trimmed, options: [], range: NSRange(location: 0, length: ns.length)) {
+                let numRange = match.range(at: 1)
+                if numRange.location != NSNotFound {
+                    return Int(ns.substring(with: numRange))
+                }
+            }
+        }
+        
+        // Bare leading problem numbers (e.g. "4", "8.", "8 (a)")
+        let barePattern = #"^\s*#?(\d+)(?:\s*(?:[:.\)\-]|$|\([a-jA-JivxIVX]+\)))"#
+        if let regex = try? NSRegularExpression(pattern: barePattern, options: []) {
+            let ns = trimmed as NSString
+            if let match = regex.firstMatch(in: trimmed, options: [], range: NSRange(location: 0, length: ns.length)) {
                 let numRange = match.range(at: 1)
                 if numRange.location != NSNotFound {
                     return Int(ns.substring(with: numRange))
@@ -1710,6 +1727,301 @@ extension AIHelper {
             }
         }
         return nil
+    }
+    
+    /// Extracts explicit subpart token (a..j or i..x) from an answer label while ignoring ordinary English words.
+    nonisolated public func extractSubpartTokenFromLabel(_ label: String) -> String? {
+        let parenPattern = #"\(\s*([a-jA-J]|i{1,4}|iv|v|vi{1,3}|ix|x)\s*\)"#
+        if let reg = try? NSRegularExpression(pattern: parenPattern, options: [.caseInsensitive]) {
+            let ns = label as NSString
+            if let m = reg.firstMatch(in: label, options: [], range: NSRange(location: 0, length: ns.length)), m.numberOfRanges > 1 {
+                return ns.substring(with: m.range(at: 1)).lowercased()
+            }
+        }
+        
+        let suffixPattern = #"(?:^|\b(?:Part|Subpart)\s+|(?:Problem|Question|Exercise|Task|Q)\s*\d+\s*)([a-jA-J])(?:\)|\.|\b)"#
+        if let reg = try? NSRegularExpression(pattern: suffixPattern, options: [.caseInsensitive]) {
+            let ns = label as NSString
+            if let m = reg.firstMatch(in: label, options: [], range: NSRange(location: 0, length: ns.length)), m.numberOfRanges > 1 {
+                return ns.substring(with: m.range(at: 1)).lowercased()
+            }
+        }
+        return nil
+    }
+    
+    /// Detects if a combined PDF starts with duplicate unsolved questions and transitions to a SOLUTIONS/ANSWERS section on a later page.
+    nonisolated public func findSolutionsSectionStartPage(pageTexts: [String]) -> Int {
+        guard pageTexts.count >= 2 else { return 0 }
+        
+        func hasSolutionsBannerNearTop(_ text: String) -> Bool {
+            let nonEmptyLines = text.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            for line in nonEmptyLines.prefix(6) {
+                let cleaned = line.replacingOccurrences(of: #"[*_#:]"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if cleaned.range(of: #"(?i)^(?:worked\s+solutions?|solutions?|answers?|marking\s+scheme)(?:\s+(?:sheet|key|manual))?(?:\s*\d*)?$"#, options: .regularExpression) != nil {
+                    return true
+                }
+            }
+            return false
+        }
+        
+        func startsAtProblemOne(_ text: String) -> Bool {
+            return text.range(of: #"(?m)^[ \t]*(?:Problem|Question|Q\.?)?[ \t]*1(?:\.|\)|:)(?:[ \t]|$)"#, options: .regularExpression) != nil
+        }
+        
+        if hasSolutionsBannerNearTop(pageTexts[0]) {
+            return 0
+        }
+        guard startsAtProblemOne(pageTexts[0]) else {
+            return 0
+        }
+        
+        for idx in 1..<pageTexts.count {
+            if hasSolutionsBannerNearTop(pageTexts[idx]) {
+                let startsHere = startsAtProblemOne(pageTexts[idx])
+                let startsNext = (idx + 1 < pageTexts.count) && startsAtProblemOne(pageTexts[idx + 1])
+                if startsHere || startsNext {
+                    return idx
+                }
+            }
+        }
+        return 0
+    }
+    
+    /// Splits any extracted answer block that accidentally merged a continuation of one problem with the next numbered problem solution.
+    nonisolated public func preSplitEmbeddedAnswerHeaders(_ answers: [ExtractedAnswer], questions: [ExtractedProblem] = []) -> [ExtractedAnswer] {
+        var result = [ExtractedAnswer]()
+        var lastProblemNum: Int? = nil
+        let maxKnownNum = questions.isEmpty ? 99 : questions.count
+        
+        let explicitHeaderRegex = try? NSRegularExpression(
+            pattern: #"^[ \t]*(?:###[ \t]*)?(?:Problem|Question|Exercise|Task|Solution|Answer)\s*#?(\d+)\b(?![ \t]*\([b-jB-J]|ii)"#,
+            options: [.caseInsensitive]
+        )
+        let bareNumberRegex = try? NSRegularExpression(
+            pattern: #"^[ \t]*(\d+)\.[ \t]+([A-Za-z$\\].*)$"#,
+            options: []
+        )
+        
+        for ans in answers {
+            if let labelNum = extractProblemNumberFromLabel(ans.label), labelNum >= 1 && labelNum <= maxKnownNum {
+                lastProblemNum = labelNum
+            }
+            
+            let hasInternalList = (ans.content.range(of: #"(?m)^[ \t]*1\.[ \t]+"#, options: .regularExpression) != nil) &&
+                                  (ans.content.range(of: #"(?m)^[ \t]*2\.[ \t]+"#, options: .regularExpression) != nil) &&
+                                  (lastProblemNum != nil && lastProblemNum != 1)
+            
+            let lines = ans.content.components(separatedBy: .newlines)
+            var currentLabel = ans.label
+            var currentLines = [String]()
+            
+            for (lineIdx, line) in lines.enumerated() {
+                if lineIdx == 0 {
+                    currentLines.append(line)
+                    continue
+                }
+                
+                let nsLine = line as NSString
+                let lineRange = NSRange(location: 0, length: nsLine.length)
+                var splitNum: Int? = nil
+                var strippedLine = line
+                
+                if let reg = explicitHeaderRegex,
+                   let m = reg.firstMatch(in: line, options: [], range: lineRange),
+                   m.numberOfRanges > 1,
+                   let parsedNum = Int(nsLine.substring(with: m.range(at: 1))),
+                   parsedNum >= 1, parsedNum <= maxKnownNum, parsedNum != lastProblemNum {
+                    splitNum = parsedNum
+                } else if !hasInternalList,
+                          let reg = bareNumberRegex,
+                          let m = reg.firstMatch(in: line, options: [], range: lineRange),
+                          m.numberOfRanges > 2,
+                          let parsedNum = Int(nsLine.substring(with: m.range(at: 1))),
+                          parsedNum >= 2, parsedNum <= maxKnownNum, parsedNum != lastProblemNum {
+                    let isSequentialNext = (lastProblemNum != nil && parsedNum == lastProblemNum! + 1)
+                    let semanticMatch: Bool = {
+                        guard !questions.isEmpty, parsedNum - 1 < questions.count else { return false }
+                        let tail = lines[lineIdx...].joined(separator: "\n")
+                        return questionMatchScore(ExtractedAnswer(label: "", content: tail), withQuestion: questions[parsedNum - 1].content) >= 3
+                    }()
+                    if isSequentialNext || semanticMatch {
+                        splitNum = parsedNum
+                        strippedLine = nsLine.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespaces)
+                    }
+                }
+                
+                if let newNum = splitNum {
+                    let chunkContent = currentLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !chunkContent.isEmpty {
+                        result.append(ExtractedAnswer(label: currentLabel, content: chunkContent))
+                    }
+                    currentLabel = "Problem \(newNum)"
+                    lastProblemNum = newNum
+                    currentLines = strippedLine.isEmpty ? [] : [strippedLine]
+                } else {
+                    currentLines.append(line)
+                }
+            }
+            
+            let trailing = currentLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trailing.isEmpty {
+                result.append(ExtractedAnswer(label: currentLabel, content: trailing))
+            }
+        }
+        
+        return result
+    }
+    
+    /// Discards an initial run of improvised/unsolved-page answers when a combined PDF restarts at Problem 1 in the real SOLUTIONS section.
+    nonisolated public func discardDuplicatePrefixAnswerRun(_ answers: [ExtractedAnswer], questionCount: Int) -> [ExtractedAnswer] {
+        guard answers.count >= 2, questionCount >= 2 else { return answers }
+        
+        var lastRestartIdx: Int? = nil
+        for i in 1..<answers.count {
+            if extractProblemNumberFromLabel(answers[i].label) == 1 {
+                lastRestartIdx = i
+            }
+        }
+        guard let restartIdx = lastRestartIdx, restartIdx > 0 else { return answers }
+        
+        let prefixNums = Set(answers[0..<restartIdx].compactMap { ans -> Int? in
+            guard let n = extractProblemNumberFromLabel(ans.label), n >= 1 && n <= questionCount else { return nil }
+            return n
+        })
+        let suffixNums = Set(answers[restartIdx..<answers.count].compactMap { ans -> Int? in
+            guard let n = extractProblemNumberFromLabel(ans.label), n >= 1 && n <= questionCount else { return nil }
+            return n
+        })
+        
+        let requiredSuffixCount = max(2, min(prefixNums.count, (questionCount + 1) / 2))
+        if (prefixNums.max() ?? 0) >= 2 && suffixNums.count >= requiredSuffixCount {
+            self.logToFile("[AI Batch Importer LOG] Detected solution numbering restart at Problem 1 (answer index \(restartIdx)). Discarding \(restartIdx) leading non-solution/prefix blocks (covering \(prefixNums.count) problems) in favor of \(answers.count - restartIdx) official solution blocks.")
+            return Array(answers[restartIdx...])
+        }
+        return answers
+    }
+    
+    /// Matches extracted answer blocks sequentially to extracted questions with embedded-header splitting,
+    /// duplicate-prefix discarding, floating-figure lookback, and subpart-aware transition heuristics.
+    nonisolated public func matchExtractedAnswersToQuestions(questions: [ExtractedProblem], rawAnswers: [ExtractedAnswer]) -> [Int: [ExtractedAnswer]] {
+        guard !questions.isEmpty && !rawAnswers.isEmpty else { return [:] }
+        
+        let deduped = deduplicateExtractedAnswers(rawAnswers)
+        let splitAnswers = preSplitEmbeddedAnswerHeaders(deduped, questions: questions)
+        let extractedAnswers = discardDuplicatePrefixAnswerRun(splitAnswers, questionCount: questions.count)
+        
+        var assignedAnswers: [Int: [ExtractedAnswer]] = [:]
+        var currentProblemNum = 1
+        var seenSubparts: [String] = []
+        
+        let p1Pattern = #"^\s*(?:Problem|Question|Exercise|Task|Part)?\s*(?:\(?1\)?|\(?a\)?|1a)(?:\b|[:.\)\-]|$)"#
+        let lateSubpartPattern = #"(?:\(?[cd]\)?|\b[34]\b|Problem\s+d)"#
+        
+        func expectedMaxSubpart(for questionContent: String) -> String? {
+            let subs = self.extractQuestionSubparts(questionContent)
+            if let last = subs.last?.subpart {
+                return last.trimmingCharacters(in: CharacterSet(charactersIn: "() \t")).lowercased()
+            }
+            return nil
+        }
+        
+        let maxSubparts = questions.map { expectedMaxSubpart(for: $0.content) }
+        
+        for (ansIdx, ans) in extractedAnswers.enumerated() {
+            var rawNum = self.extractProblemNumberFromLabel(ans.label)
+            
+            // Don't let a generic "Problem 1" header pull us back if we have already progressed past Problem 1
+            if rawNum == 1 && currentProblemNum > 1 {
+                rawNum = nil
+            }
+            
+            // Guard against handwritten '(c)' misread as 'Problem 3' right before the actual 'Problem 3 (a)'
+            if let num = rawNum, num == currentProblemNum + 1, extractSubpartTokenFromLabel(ans.label) == nil, ansIdx + 1 < extractedAnswers.count {
+                let nextAns = extractedAnswers[ansIdx + 1]
+                if self.extractProblemNumberFromLabel(nextAns.label) == num && extractSubpartTokenFromLabel(nextAns.label) == "a" {
+                    rawNum = nil
+                }
+            }
+            
+            if let num = rawNum, num > currentProblemNum && num <= questions.count {
+                currentProblemNum = num
+                seenSubparts = [ans.label]
+            } else {
+                // Floating figure / graph lookback (e.g. wave graph on top of Page 5 belonging to Problem 3 after Problem 4 started)
+                let isFloatingGraphOrCont = ans.label.localizedCaseInsensitiveContains("continuation") ||
+                    ans.label.localizedCaseInsensitiveContains("graph") ||
+                    ans.content.lowercased().hasPrefix("the image includes a graph")
+                if rawNum == nil && currentProblemNum > 1 && isFloatingGraphOrCont {
+                    let curScore = questionMatchScore(ans, withQuestion: questions[currentProblemNum - 1].content)
+                    let prevScore = questionMatchScore(ans, withQuestion: questions[currentProblemNum - 2].content)
+                    if prevScore >= 2 && prevScore > curScore + 1 {
+                        assignedAnswers[currentProblemNum - 1, default: []].append(ans)
+                        continue
+                    }
+                }
+                
+                let maxExpected = (currentProblemNum <= maxSubparts.count) ? maxSubparts[currentProblemNum - 1] : nil
+                var hasSeenMax = false
+                if let maxExp = maxExpected {
+                    for s in seenSubparts {
+                        if let sp = extractSubpartTokenFromLabel(s), sp >= maxExp {
+                            hasSeenMax = true
+                            break
+                        }
+                    }
+                }
+                
+                if hasSeenMax && (rawNum == nil || rawNum != currentProblemNum) && (currentProblemNum + 1) <= questions.count {
+                    var staysWithCurrent = false
+                    if rawNum == nil && extractSubpartTokenFromLabel(ans.label) == nil {
+                        let curOverlap = self.questionMatchScore(ans, withQuestion: questions[currentProblemNum - 1].content)
+                        let nextOverlap = self.questionMatchScore(ans, withQuestion: questions[currentProblemNum].content)
+                        if curOverlap > nextOverlap && curOverlap >= 2 {
+                            staysWithCurrent = true
+                        }
+                    }
+                    if staysWithCurrent {
+                        seenSubparts.append(ans.label)
+                    } else {
+                        currentProblemNum += 1
+                        seenSubparts = [ans.label]
+                    }
+                } else if rawNum == nil &&
+                          currentProblemNum < questions.count &&
+                          !(assignedAnswers[currentProblemNum]?.isEmpty ?? true) &&
+                          !ans.label.localizedCaseInsensitiveContains("continuation") {
+                    // Semantic next-question transition when an answer label lacks a number (e.g. descriptive title on last page)
+                    let curScore = questionMatchScore(ans, withQuestion: questions[currentProblemNum - 1].content)
+                    let nextScore = questionMatchScore(ans, withQuestion: questions[currentProblemNum].content)
+                    if nextScore >= 4 && nextScore >= curScore * 2 + 2 {
+                        currentProblemNum += 1
+                        seenSubparts = [ans.label]
+                    } else {
+                        seenSubparts.append(ans.label)
+                    }
+                } else {
+                    let isPart1 = ans.label.range(of: p1Pattern, options: [.regularExpression, .caseInsensitive]) != nil
+                    let hasLateSubpart = seenSubparts.contains { prev in
+                        prev.range(of: lateSubpartPattern, options: [.regularExpression, .caseInsensitive]) != nil
+                    }
+                    
+                    if isPart1 && hasLateSubpart && (currentProblemNum + 1) <= questions.count {
+                        currentProblemNum += 1
+                        seenSubparts = [ans.label]
+                    } else {
+                        seenSubparts.append(ans.label)
+                    }
+                }
+            }
+            
+            let targetQ = min(max(currentProblemNum, 1), questions.count)
+            assignedAnswers[targetQ, default: []].append(ans)
+        }
+        
+        return assignedAnswers
     }
     
     /// Derives a complete worked solution and pedagogical step breakdown directly from a question statement
@@ -1893,7 +2205,7 @@ extension AIHelper {
     }
     
     func transcriptionCacheKey(for path: String, isAnswer: Bool) -> String {
-        var key = path
+        var key = isAnswer ? "v2_\(path)" : path
         if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
            let modDate = attrs[.modificationDate] as? Date,
            let size = attrs[.size] as? Int {
@@ -2289,15 +2601,33 @@ extension AIHelper {
                 return cachedAnswers
             }
             
-            // 2. Perform local visual OCR
+            // 2. Detect leading unsolved question pages in combined Q+A PDFs and perform local visual OCR from the SOLUTIONS page onward
             self.logToFile("[AI Batch Importer LOG] PDF '\(pdfPath)' — rendering page images for visual AI answer extraction")
             let images = convertPDFToImages(path: pdfPath, maxPages: 100)
+            var startPage = 0
+            if let doc = PDFDocument(url: URL(fileURLWithPath: pdfPath)) {
+                let pageLimit = min(doc.pageCount, images.count)
+                var rawPageTexts = [String]()
+                rawPageTexts.reserveCapacity(pageLimit)
+                for pIdx in 0..<pageLimit {
+                    rawPageTexts.append(doc.page(at: pIdx)?.string ?? "")
+                }
+                startPage = findSolutionsSectionStartPage(pageTexts: rawPageTexts)
+            }
+            if startPage > 0 && startPage < images.count {
+                self.logToFile("[AI Batch Importer LOG] Detected SOLUTIONS section starting on page \(startPage + 1) of \(images.count); skipping \(startPage) leading question-only page(s).")
+                self.addBatchLiveEvent("Detected SOLUTIONS section at page \(startPage + 1); skipping \(startPage) unsolved question pages.")
+                await MainActor.run {
+                    self.localPagesCompleted = min(self.localPagesTotal, self.localPagesCompleted + startPage)
+                }
+            }
             await MainActor.run {
                 self.isLocalActive = true
                 self.pipelineCurrentPhase = "Phase 1/2: Local OCR"
             }
             var allAnswers = [ExtractedAnswer]()
-            for (idx, base64) in images.enumerated() {
+            for idx in startPage..<images.count {
+                let base64 = images[idx]
                 await MainActor.run {
                     self.isLocalActive = true
                     self.localTaskStatus = "Transcribing answer page \(idx + 1) of \(images.count)..."

@@ -16,7 +16,7 @@ if [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
 elif [ -f "${VERSION_FILE}" ]; then
     APP_VERSION="$(tr -d '[:space:]' < "${VERSION_FILE}")"
 else
-    APP_VERSION="1.0.3"
+    APP_VERSION="1.0.4"
 fi
 
 if [ -z "$SDKROOT" ]; then

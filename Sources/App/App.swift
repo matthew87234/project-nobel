@@ -29,6 +29,7 @@ struct PhysicsStudyApp: App {
     @State private var showRedoConfirmationAlert: Bool = false
     @State private var preExamInitialPhase: Int = 1
     @State private var preExamStartInEditor: Bool = false
+    @State private var preExamNavigationNonce: Int = 0
     
     private var activeModuleName: String {
         if let activeModuleId = activeModuleId,
@@ -332,20 +333,22 @@ struct PhysicsStudyApp: App {
         if let activeMod = modules.first(where: { $0.id == activeModuleId }), isExamMode {
             let cardIdsKey = "pre_exam_ai_cards_\(activeMod.id)"
             let hasGeneratedAICards = (UserDefaults.standard.array(forKey: cardIdsKey) as? [Int])?.isEmpty == false
+            let isExamDone = activeMod.isExamDone
                 
                 HStack(spacing: 0) {
                     // Main Integrated Pre-Exam Button (Starts from Phase 1)
                     Button(action: {
                         preExamInitialPhase = 1
                         preExamStartInEditor = false
+                        preExamNavigationNonce += 1
                         sidebarSelection = "PreExamRoutine"
                     }) {
                         HStack(spacing: 8) {
-                            Image(systemName: "bolt.fill")
+                            Image(systemName: isExamDone ? "checkmark.circle.fill" : "bolt.fill")
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundColor(.green)
                             
-                            Text("Pre-Exam Routine")
+                            Text(isExamDone ? "Pre-Exam (Done)" : "Pre-Exam Routine")
                                 .font(.system(size: 12, weight: .bold, design: .rounded))
                                 .foregroundColor(.primary)
                             
@@ -365,8 +368,9 @@ struct PhysicsStudyApp: App {
                             showRedoConfirmationAlert = true
                         } else {
                             runAICuration(for: activeMod)
-                            preExamInitialPhase = 3
-                            preExamStartInEditor = true
+                            preExamInitialPhase = 1
+                            preExamStartInEditor = false
+                            preExamNavigationNonce += 1
                             sidebarSelection = "PreExamRoutine"
                         }
                     }) {
@@ -387,8 +391,8 @@ struct PhysicsStudyApp: App {
                     .buttonStyle(.plain)
                     .pointingHandCursor()
                     .disabled(aiHelper.isAIBusy)
-                    .help(hasGeneratedAICards ? "Redo AI Pre-Exam Selection / Edit Notes" : "Run AI Pre-Exam Selection")
-                    .accessibilityLabel(hasGeneratedAICards ? "Redo AI pre-exam selection or edit notes" : "Run AI pre-exam selection")
+                    .help(hasGeneratedAICards ? "Redo AI Phase 1 Cards / Edit Phase 3 Notes" : "Run AI Pre-Exam Selection")
+                    .accessibilityLabel(hasGeneratedAICards ? "Redo AI Phase 1 cards or edit Phase 3 notes" : "Run AI pre-exam selection")
                     .padding(.trailing, 8)
                 }
                 .background(
@@ -399,23 +403,26 @@ struct PhysicsStudyApp: App {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .stroke(Color.green.opacity(0.35), lineWidth: 1)
                 )
+                .opacity(isExamDone ? 0.65 : 1.0)
                 .padding(.horizontal, 10)
                 .padding(.bottom, 6)
                 .alert("Pre-Exam Options", isPresented: $showRedoConfirmationAlert) {
-                    Button("Redo AI Selection", role: .destructive) {
+                    Button("Redo AI Phase 1 Cards", role: .destructive) {
                         runAICuration(for: activeMod)
-                        preExamInitialPhase = 3
-                        preExamStartInEditor = true
+                        preExamInitialPhase = 1
+                        preExamStartInEditor = false
+                        preExamNavigationNonce += 1
                         sidebarSelection = "PreExamRoutine"
                     }
-                    Button("Change / Edit Notes") {
+                    Button("Edit Phase 3 Notes") {
                         preExamInitialPhase = 3
                         preExamStartInEditor = true
+                        preExamNavigationNonce += 1
                         sidebarSelection = "PreExamRoutine"
                     }
                     Button("Cancel", role: .cancel) { }
                 } message: {
-                    Text("Select 'Redo AI Selection' to curate fresh Phase 1 flashcards and edit your Phase 3 prepared notes, or 'Change / Edit Notes' to update your formulas.")
+                    Text("Select 'Redo AI Phase 1 Cards' to generate a fresh priming deck in Phase 1, or 'Edit Phase 3 Notes' to jump straight to your cheat sheet.")
                 }
             }
     }
@@ -996,22 +1003,14 @@ struct PhysicsStudyApp: App {
 
     @ViewBuilder
     private var flashcardManagerSheet: some View {
-        FlashcardsView(activeModuleId: activeModuleId, activeYear: activeYear, mode: .manage, isExamMode: isExamMode)
-            .frame(width: 780, height: 520)
-            .overlay(
-                VStack {
-                    HStack {
-                        Spacer()
-                        Button("Close") {
-                            showFlashcardManager = false
-                        }
-                        .buttonStyle(.bordered)
-                        .pointingHandCursor()
-                        .padding()
-                    }
-                    Spacer()
-                }
-            )
+        FlashcardsView(
+            activeModuleId: activeModuleId,
+            activeYear: activeYear,
+            mode: .manage,
+            isExamMode: isExamMode,
+            onClose: { showFlashcardManager = false }
+        )
+        .frame(minWidth: 920, idealWidth: 980, minHeight: 600, idealHeight: 660)
     }
     
     @ViewBuilder
@@ -1143,19 +1142,35 @@ struct PhysicsStudyApp: App {
     
     @ViewBuilder
     private var examDateBadge: some View {
-        if let activeMod = modules.first(where: { $0.id == activeModuleId }), !activeMod.testDate.isEmpty {
-            let helpText = activeMod.daysRemainingFormatted.isEmpty ? "Exam Date for \(activeMod.code): \(activeMod.testDateFormattedDateOnly)" : "Exam Date for \(activeMod.code): \(activeMod.daysRemainingFormatted) (\(activeMod.testDateFormattedDateOnly))"
-            HStack(spacing: 6) {
-                Image(systemName: "calendar")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(.secondary)
-                Text(activeMod.testDateFormattedDateOnly)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(.primary)
+        if let activeMod = modules.first(where: { $0.id == activeModuleId }),
+           (!activeMod.testDate.isEmpty || activeMod.isExamDone) {
+            if activeMod.isExamDone {
+                let dateInfo = activeMod.testDate.isEmpty ? "Marked completed" : "Exam Date: \(activeMod.testDateFormattedDateOnly)"
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.green)
+                    Text("Exam Done")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.green)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 2)
+                .help("\(activeMod.code): \(dateInfo) • Excluded from Flashcards & Problems practice")
+            } else {
+                let helpText = activeMod.daysRemainingFormatted.isEmpty ? "Exam Date for \(activeMod.code): \(activeMod.testDateFormattedDateOnly)" : "Exam Date for \(activeMod.code): \(activeMod.daysRemainingFormatted) (\(activeMod.testDateFormattedDateOnly))"
+                HStack(spacing: 6) {
+                    Image(systemName: "calendar")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.secondary)
+                    Text(activeMod.testDateFormattedDateOnly)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(.primary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 2)
+                .help(helpText)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 2)
-            .help(helpText)
         }
     }
     
@@ -1188,6 +1203,7 @@ struct PhysicsStudyApp: App {
                 activeModule: activeMod,
                 initialPhase: preExamInitialPhase,
                 startInEditor: preExamStartInEditor,
+                navigationNonce: preExamNavigationNonce,
                 onFinishWarmup: {
                     sidebarSelection = "Dashboard"
                     isExamMode = true
@@ -1212,6 +1228,7 @@ struct PhysicsStudyApp: App {
                 self.activeModuleId = nil
             }
         }
+        NotificationCenter.default.post(name: .modulesDidChange, object: nil)
     }
     
     private func restoreSettings() {
